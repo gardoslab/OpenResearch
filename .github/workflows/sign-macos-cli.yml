@@ -10,6 +10,10 @@ on:
       plan:
         required: true
         type: string
+      skip-signing:
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,7 +38,7 @@ jobs:
     name: sign (${{ join(matrix.targets, ', ') }})
     needs: targets
     # Dry runs build development binaries that are never published.
-    if: ${{ !fromJson(inputs.plan).announcement_tag_is_implicit }}
+    if: ${{ !fromJson(inputs.plan).announcement_tag_is_implicit && !inputs.skip-signing }}
     strategy:
       matrix: ${{ fromJson(needs.targets.outputs.matrix) }}
     runs-on: macos-latest
