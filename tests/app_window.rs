@@ -201,7 +201,7 @@ async fn a_window_that_goes_away_leaves_its_server_to_hand_off_even_after_an_upd
     let pid = window.server.id();
     let before = window.instance().await;
 
-    fs::write(config(&window.root).join("update-check-unknown.json"), json!({"checked_at":0,"latest":"0.2.99","installed_version":"0.2.99","installed_tag":"v0.2.99"}).to_string()).unwrap();
+    fs::write(config(&window.root).join("update-check-unknown.json"), json!({"checked_at":0,"latest":"99.0.0","installed_version":"99.0.0","installed_tag":"v99.0.0"}).to_string()).unwrap();
     let response = window
         .client
         .post(format!("{}/api/update/restart", window.url))
@@ -288,7 +288,7 @@ async fn a_restart_whose_successor_cannot_start_says_why_last_for_its_window_to_
     let mut window = Window::open_from(&exe).await;
     fs::remove_dir_all(&bin).unwrap();
 
-    fs::write(config(&window.root).join("update-check-unknown.json"), json!({"checked_at":0,"latest":"0.2.99","installed_version":"0.2.99","installed_tag":"v0.2.99"}).to_string()).unwrap();
+    fs::write(config(&window.root).join("update-check-unknown.json"), json!({"checked_at":0,"latest":"99.0.0","installed_version":"99.0.0","installed_tag":"v99.0.0"}).to_string()).unwrap();
     let response = window
         .client
         .post(format!("{}/api/update/restart", window.url))

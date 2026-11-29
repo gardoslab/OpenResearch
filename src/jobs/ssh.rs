@@ -29,7 +29,6 @@ pub use container::{
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Stdio;
-#[cfg(unix)]
 use std::time::Duration;
 
 use crate::error::{anyhow, Result};

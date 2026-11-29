@@ -107,7 +107,7 @@ async fn local_cancel_and_observe_survive_an_orx_up_exec_restart() {
         .json()
         .await
         .unwrap();
-    fs::write(config.join("update-check-unknown.json"), json!({"checked_at":0,"latest":"0.2.99","installed_version":"0.2.99","installed_tag":"v0.2.99"}).to_string()).unwrap();
+    fs::write(config.join("update-check-unknown.json"), json!({"checked_at":0,"latest":"99.0.0","installed_version":"99.0.0","installed_tag":"v99.0.0"}).to_string()).unwrap();
     let response = client
         .post(format!("{url}/api/update/restart"))
         .send()

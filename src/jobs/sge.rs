@@ -1398,15 +1398,15 @@ mod tests {
         assert_eq!(map_inspect_token("nonsense").stage, "RUNNING");
     }
 
-    /// Eqw is terminal in effect, but the SUPERVISOR owns that escalation (it
-    /// fetches the reason and qdels the job), so the mapper must not report a
-    /// stage the shared terminal check would act on.
+    /// Eqw is terminal in effect, but the engine adapter owns that escalation
+    /// (it fetches the reason and qdels the job), so the mapper must not report
+    /// a stage the shared terminal check would act on.
     #[test]
     fn eqw_is_blocked_rather_than_running() {
         for blocked in ["QS Eqw", "QS Ehqw", "QS EhRqw"] {
             assert_eq!(map_inspect_token(blocked).stage, "BLOCKED", "{blocked}");
         }
-        assert_eq!(map_inspect_token("QS GONE").stage, "GONE");
+        assert_eq!(map_inspect_token("GONE").stage, "GONE");
     }
 
     #[test]

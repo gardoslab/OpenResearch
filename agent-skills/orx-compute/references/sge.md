@@ -15,8 +15,9 @@ orx exp run <expId> --backend sge --flavor cpu
   is configured.
 - There is no image flag. The cluster environment — modules, conda, and the
   login profile — is used as-is. Jobs run under a login shell.
-- A detached `orx supervise` process records scheduler status and logs; do not
-  kill it.
+- `orx up` records scheduler status and logs while it runs; there is no
+  separate process to keep alive. Runs started by an older version are picked
+  up by `orx up`.
 
 ## `--flavor`
 
