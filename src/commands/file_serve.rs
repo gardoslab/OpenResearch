@@ -176,13 +176,10 @@ pub async fn disk_response(
             Body::empty(),
         )?;
         if let Ok(modified) = metadata.modified() {
-            let nanos = modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
+            let version = files::artifact_version(size, modified.max(std::time::UNIX_EPOCH));
             result
                 .headers_mut()
-                .insert(header::ETAG, format!("W/\"{size}-{nanos}\"").parse()?);
+                .insert(header::ETAG, format!("W/\"{version}\"").parse()?);
         }
         return Ok(result);
     }
@@ -233,7 +230,7 @@ pub async fn git_response(
 
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
-    let mut child = tokio::process::Command::new("git")
+    let mut child = tokio::process::Command::from(crate::local::git::git_command())
         .current_dir(repo)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["cat-file", "blob", &spec])
@@ -481,7 +478,7 @@ mod tests {
             &["config", "user.name", "orx-test"][..],
             &["config", "user.email", "orx-test@example.com"][..],
         ] {
-            assert!(std::process::Command::new("git")
+            assert!(crate::process::command("git")
                 .current_dir(&dir)
                 .args(args)
                 .status()
@@ -493,7 +490,7 @@ mod tests {
             &["add", "sample.bin"][..],
             &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "sample"][..],
         ] {
-            assert!(std::process::Command::new("git")
+            assert!(crate::process::command("git")
                 .current_dir(&dir)
                 .args(args)
                 .status()

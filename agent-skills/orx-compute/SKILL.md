@@ -1,101 +1,84 @@
 ---
 name: orx-compute
-description: "Launch and monitor experiment runs and route guidance for hf, modal, k8s/Kubernetes, ssh, slurm, sge/SCC, ray, OpenResearch, Tinker, and local backends. Covers the fixed run contract, sizing, cancellation, and wait versus wake. Use before any launch or relaunch, when authoring a k8s manifest, choosing or switching compute, or handling an OOM, stall, or timeout; then read one backend reference."
+description: "Launch, size, price and stop runs on any backend. Use before any launch or relaunch, when choosing or configuring compute, when a run OOMs, stalls or times out, or for a standalone machine."
 ---
 
 Each run uses an immutable snapshot of the experiment branch's recorded commit.
-Remote backends receive that snapshot; Tinker extracts it for a local controller
-whose SDK sends model operations remotely.
+Remote backends receive that snapshot; Tinker extracts it for a local
+controller whose SDK sends model operations remotely.
 
 ```sh
-orx exp status <expId>                 # branch, parent, run command, latest run + commit
-orx compute                            # browse GPU offers across all providers
-orx compute --gpu H100_SXM --count 1   # filter GPU offers
-orx compute --cpu                      # browse CPU-only offers
+orx exp status <expId>                 # branch, parent, run command, latest run: stage, estimate, measures
 orx exp run <expId>                    # launch on the configured default
-orx exp cancel <expId>                 # cancel the in-flight run
+orx exp cancel <expId> --reason '…'    # cancel the in-flight run, saying why
+orx metrics <runId> [<runId>…]         # what runs logged to Trackio
 ```
 
-## Universal launch contract
+## Launch contract
 
 - **Launch all experiment compute with `orx exp run`.** Never invoke provider
-  CLIs, schedulers, raw SSH, or the training command directly. The worktree is
-  for editing, Git, orchestration, and lightweight checks; direct jobs are
-  untracked and may run code other than the recorded commit.
-- **Keep the run command fixed.** Set it once on the baseline and vary code or
-  configuration on child branches. If none exists, use `orx project edit
-  <projectId> --run-command '<cmd>'` before launching.
-- **Commit before launching.** Every backend runs the recorded commit's
-  immutable source snapshot. Uncommitted files are excluded; no backend needs a
-  GitHub push.
-- `orx exp run` queues the run and returns immediately. Follow it with `orx
-  runs`, `orx logs`, `orx exp wait`, or `orx exp wake`.
-- `--force` permits a deliberate concurrent run on the same experiment.
-  Without it, `orx` rejects a launch while that node already has a run in
-  flight.
+  CLIs, schedulers, raw SSH, or the training command directly: direct jobs are
+  untracked and may run code other than the recorded commit. The worktree is
+  for editing, Git, orchestration, and lightweight checks.
+- **Keep the run command fixed.** Set it once on the baseline (if none exists,
+  `orx project edit --run-command '<cmd>'`) and vary code or
+  configuration on child branches.
+- **Commit before launching.** Uncommitted files are excluded; no backend needs
+  a GitHub push.
+- **Estimate before every launch,** unasked: run
+  `orx exp run <expId> --estimate` with the `--backend` and `--flavor` the
+  launch will use, and give the user its time, cost and hardware in one line
+  before launching, or in the plan when planning; name the hardware that timed
+  it when that differs from the launch's. Run it the same way when the user
+  asks what a run would cost on some compute.
+- `orx exp run` queues the run and returns immediately; follow the post-launch
+  check in `orx-experiment-runs`. Without `--force`, `orx` rejects a launch
+  while the experiment already has a run in flight; pass it only for a
+  deliberate concurrent run.
+- The launching chat is subscribed automatically: results arrive once it is
+  idle, possibly several in one message. Silence does not mean a run failed.
+  Never keep a turn waiting, with `orx exp wait` or with `sleep` over
+  `orx runs`: it holds back the user's next message.
+- A baseline reports its stages and measures (children inherit them) as
+  `orx-experiment-runs` describes, using `assets/orx_run.py`. Signals are
+  advisory: confirm trouble in the raw log before changing the experiment.
 
-## Resolve the backend, then read one guide
+Read when:
+- references/tracking.md — before logging metrics or reading `ORX_*` variables in a run, and for `orx metrics` or `orx tensorboard`
+- references/sizing.md — before choosing GPU or CPU, a shape, or a timeout, or browsing offers
+- references/result-messages.md — when a result, attention or cancellation message arrives
+- references/watching.md — for a run launched elsewhere, an interim result, or a process watching a run
 
-The session playbook states the configured default. A bare `orx exp run
-<expId>` uses it. Use another backend only when the user names one; a connected
-credential is not a signal to switch.
+## Choose the backend, then read one guide
 
-Before constructing the launch command, read exactly one reference relative to
-this `SKILL.md`:
-
-| Backend | Required guide |
-|---|---|
-| Hugging Face Jobs (`hf`) | [references/hf.md](references/hf.md) |
-| Modal (`modal`) | [references/modal.md](references/modal.md) |
-| Kubernetes (`k8s`) | [references/k8s.md](references/k8s.md) |
-| SSH (`ssh`) | [references/ssh.md](references/ssh.md) |
-| Slurm (`slurm`) | [references/slurm.md](references/slurm.md) |
-| Sun Grid Engine (`sge`) | [references/sge.md](references/sge.md) |
-| Ray Jobs (`ray`) | [references/ray.md](references/ray.md) |
-| OpenResearch (`openresearch`) | [references/openresearch.md](references/openresearch.md) |
-| Tinker (`tinker`) | [references/tinker.md](references/tinker.md) |
-| This machine (`local`) | [references/local.md](references/local.md) |
-
-Do not read guides for backends you are not using. Kubernetes manifest work
-always requires `references/k8s.md` before creating or editing the manifest.
-If the installed reference cannot be read, `orx skill compute/<backend>` prints
-the same canonical document.
-
-## Waiting on runs — `orx exp wait`
-
-Block until a run changes state when you want to act as soon as it finishes:
+Before configuring compute or constructing a launch command:
 
 ```sh
-orx exp wait <expId>                    # wait for this experiment's latest run
-orx exp wait --project <projectId>      # return on the first project completion
-orx exp wait <expId> --interval 10 --timeout 3600
+orx compute status --json
+orx compute instructions show --json   # machine-wide CUSTOM.md: content, path, revision
 ```
 
-- Pass exactly one of `<expId>` or `--project`.
-- `--project` is the budget-loop primitive: it returns on the first completion,
-  not on starts or queued-to-running transitions. Reissue it once per loop tick.
-- A wait is a sleep-until-change signal, not the source of truth. After every
-  return, read `orx runs <projectId>` and reconcile all newly terminal runs.
-- When nothing is in flight, project wait returns `drained: no runs in flight`.
-- The default interval is 5 seconds and timeout is 1800 seconds. Timeout exits
-  non-zero and means nothing changed yet, not that the run failed.
-- Failed runs include a `reason:` line. Provider-capacity failures are often
-  retryable; failures after startup require reading `orx logs <runId>`.
-- A failed run is not a new node. Repair and relaunch the same experiment as
-  described by `orx-experiment-tree`.
+Missing or blank content means no custom instructions; otherwise read the
+section for the selected backend or host. The session playbook states this
+project's default, which a bare `orx exp run <expId>` uses. Use another
+backend only when the user names one; a connected credential is not a signal
+to switch. `orx compute default set` changes this project's default; add
+`--machine` only when the user asks for every project. Read exactly one guide, never those for backends you are not using.
+If an installed reference cannot be read, `orx skill compute/<name>` prints
+`references/<name>.md`.
 
-### Going idle instead — `orx exp wake`
+- references/hf.md — Hugging Face Jobs (`hf`)
+- references/modal.md — Modal (`modal`)
+- references/k8s.md — Kubernetes (`k8s`), always before creating or editing a manifest
+- references/ssh.md — SSH (`ssh`)
+- references/slurm.md — Slurm (`slurm`), including `--cpus`, `--mem` and `--flavor cpu`
+- references/sge.md — Sun Grid Engine (`sge`), including BU SCC
+- references/ray.md — Ray Jobs (`ray`)
+- references/vercel.md — Vercel Sandbox (`vercel`)
+- references/openresearch.md — OpenResearch (`openresearch`)
+- references/tinker.md — Tinker (`tinker`)
+- references/local.md — this machine (`local`)
 
-After launching, use `orx exp wake <expId>` when you want to end the turn and
-resume after that run succeeds or fails. Wake-up is opt-in, fires only for
-`done` or `failed`, and waits behind queued user messages. Use either wait or
-wake for a run, not both.
-
-## Sizing compute
-
-- Decide GPU versus CPU first. API-driven evaluation and data preparation often
-  run more cheaply on CPU.
-- Pick the smallest shape that fits the model and a minimal batch.
-- Escalate after a real OOM or hopelessly slow run instead of starting with the
-  largest accelerator.
-- Raise the timeout only for genuinely long runs.
+Read when:
+- references/configuration.md — to configure a backend, test a connection, log in, save credentials, edit SSH aliases, or change custom instructions
+- references/instances.md — when the user wants a persistent machine for manual work rather than a run

@@ -1,10 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
-import { setGlobalInstructions, setProjectInstructions, type Project } from "../api";
+import { type Project } from "../api";
 import { m } from "../paraglide/messages.js";
-import { getGlobalInstructionsQuery, getProjectInstructionsQuery } from "../queries/settings";
-import { setScopedQueryData } from "../queries/client";
+import { useWorkspace } from "../workspace";
 import { Button, LoadingRow, Spinner } from "./ui";
 
 const CARD_CLASS_NAME = "flex flex-col gap-3 rounded-lg border border-border bg-background px-4.5 py-4 text-sm";
@@ -66,47 +65,10 @@ function InstructionsEditor({
   );
 }
 
-/** The Instructions tab on the Projects page: rules every agent follows in every project. */
-export function GlobalInstructionsSettings() {
-  const options = getGlobalInstructionsQuery();
-  const query = useQuery(options);
-  const current = query.data;
-
-  if (!current) {
-    return query.error ? (
-      <div className="text-accent-red">{query.error.message}</div>
-    ) : (
-      <LoadingRow><Spinner /> {m.settings_page_loading()}</LoadingRow>
-    );
-  }
-
-  const apply = (next: typeof current) => setScopedQueryData(options.queryKey, next);
-  return (
-    <div className={CARD_CLASS_NAME}>
-      <p className="m-0 text-subtext">{m.instructions_global_description()}</p>
-      {current.isDefault && <p className="m-0 text-subtext">{m.instructions_using_default()}</p>}
-      <InstructionsEditor
-        key={`${current.isDefault}:${current.text}`}
-        stored={current.text}
-        placeholder={m.instructions_global_placeholder()}
-        // Text identical to the built-in default is stored as "unset", so a later
-        // improvement to the default still reaches anyone who never changed it.
-        onSave={(text) => setGlobalInstructions(text === current.defaultText ? null : text).then(apply)}
-        extraActions={
-          !current.isDefault && (
-            <Button type="button" onClick={() => void setGlobalInstructions(null).then(apply)}>
-              {m.instructions_restore_default()}
-            </Button>
-          )
-        }
-      />
-    </div>
-  );
-}
-
 /** Settings → Instructions: rules for the open project only, added after the global ones. */
 export function ProjectInstructionsSection({ project }: { project: Project }) {
-  const options = getProjectInstructionsQuery(project.id);
+  const workspace = useWorkspace();
+  const options = workspace.queries.getProjectInstructionsQuery(project.id);
   const query = useQuery(options);
   const current = query.data;
 
@@ -126,7 +88,7 @@ export function ProjectInstructionsSection({ project }: { project: Project }) {
             <InstructionsEditor
               stored={current.text}
               placeholder={m.instructions_project_placeholder()}
-              onSave={(text) => setProjectInstructions(project.id, text).then((saved) => setScopedQueryData(options.queryKey, saved))}
+              onSave={(text) => workspace.api.setProjectInstructions(project.id, text).then((saved) => workspace.setScopedQueryData(options.queryKey, saved))}
             />
           </div>
         )}

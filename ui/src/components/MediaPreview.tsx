@@ -1,7 +1,21 @@
 import { m } from "../paraglide/messages.js";
 import { ltr } from "../i18n";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { FilePresentation } from "../api";
+import { ImageMenu } from "./ImageMenu";
+import { MediaCopyButton, MediaDownloadButton, MediaToolbarSlot } from "./mediaToolbar";
+import { MediaUnavailable, mediaUnavailable } from "./MediaUnavailable";
+import { Spinner } from "./ui";
+
+// PDF.js is large, so it loads with the first PDF rather than the dashboard. A
+// tab left open across an update asks for a chunk the new build doesn't have.
+const PdfPreview = lazy(() =>
+  import("./PdfPreview").catch((error: unknown) => {
+    console.error("PDF viewer failed to load", error);
+    return { default: DownloadFallback };
+  }),
+);
 
 export type MediaPreviewKind = Exclude<FilePresentation, "text" | "unknown" | "download">;
 
@@ -19,10 +33,10 @@ export function mediaPreviewKind(
   return null;
 }
 
-function DownloadFallback({ url, name }: { url: string; name: string }) {
+function DownloadFallback({ url, name, explain = true }: { url: string; name: string; explain?: boolean }) {
   return (
     <div className="file-view-note py-2.5 px-4 text-sm text-muted">
-      {m.media_preview_this_browser_can_t_preview_this_media_format()}{" "}
+      {explain && <>{m.media_preview_this_browser_can_t_preview_this_media_format()}{" "}</>}
       <a href={url} download={name}>{m.media_preview_download()} {ltr(name)}</a>
     </div>
   );
@@ -32,18 +46,23 @@ export function MediaPreview({
   kind,
   url,
   name,
-  downloadBar = true,
+  download = true,
 }: {
   kind: MediaPreviewKind;
   url: string;
   name: string;
-  /** The footer download strip. Off where the surrounding view offers its own
-   * download control and the preview should fill the pane. */
-  downloadBar?: boolean;
+  /** Off where the surrounding view already offers its own download control. */
+  download?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
+  const toolbarSlot = useContext(MediaToolbarSlot);
+  const image = useRef<HTMLImageElement>(null);
 
   useEffect(() => setFailed(false), [kind, url]);
+
+  if ((kind === "video" || kind === "audio") && mediaUnavailable()) return <div>
+    <MediaUnavailable /><DownloadFallback url={url} name={name} explain={false} />
+  </div>;
 
   if (failed) return <DownloadFallback url={url} name={name} />;
 
@@ -51,7 +70,7 @@ export function MediaPreview({
   if (kind === "image") {
     preview = (
       <div className="fpreview-image flex min-h-0 flex-1 items-start justify-center overflow-auto p-6 [&_img]:max-w-full [&_img]:h-auto [&_img]:border [&_img]:border-border [&_img]:rounded-sm">
-        <img src={url} alt={name} onError={() => setFailed(true)} />
+        <ImageMenu src={url} name={name}><img ref={image} src={url} alt={name} onError={() => setFailed(true)} /></ImageMenu>
       </div>
     );
   } else if (kind === "audio") {
@@ -82,26 +101,27 @@ export function MediaPreview({
     );
   } else {
     preview = (
-      <object
-        className="fpreview-pdf block min-h-0 flex-1 w-full border-0"
-        aria-label={name}
-        data={url}
-        type="application/pdf"
-        onError={() => setFailed(true)}
+      <Suspense
+        fallback={
+          <div className="flex min-h-0 flex-1 items-center justify-center">
+            <Spinner />
+          </div>
+        }
       >
-        <DownloadFallback url={url} name={name} />
-      </object>
+        <PdfPreview key={url} url={url} name={name} download={download} onError={() => setFailed(true)} />
+      </Suspense>
     );
   }
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       {preview}
-      {downloadBar && (
-        <div className="shrink-0 border-t border-border-variant py-1.5 px-3 text-end text-sm">
-          <a href={url} download={name}>{m.media_preview_download()} {name}</a>
-        </div>
-      )}
+      {/* PdfPreview renders its own so the button stays after its lazily mounted controls. */}
+      {download && kind !== "pdf" && toolbarSlot &&
+        createPortal(<>
+          {kind === "image" && <MediaCopyButton image={image} />}
+          <MediaDownloadButton url={url} name={name} />
+        </>, toolbarSlot)}
     </div>
   );
 }

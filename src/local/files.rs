@@ -12,10 +12,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::error::{anyhow, Result};
+use crate::error::{anyhow, Context as _, Result};
 use crate::store::data_dir;
 
 use super::model::LocalProject;
@@ -30,7 +31,7 @@ const MAX_ENTRIES: usize = 2000;
 /// though the product surface is called Artifacts. A pre-v0.1.48 `artifacts/`
 /// root is still migrated in place when no `files/` root exists; when both
 /// exist, `files/` remains authoritative and the legacy root is untouched.
-fn files_root() -> PathBuf {
+pub(super) fn files_root() -> PathBuf {
     let root = data_dir().join("files");
     let legacy = data_dir().join("artifacts");
     if !root.exists() && legacy.is_dir() {
@@ -63,6 +64,83 @@ pub fn ensure_dir(project: &LocalProject) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)
         .map_err(|e| anyhow!("Could not create {}: {}", dir.display(), e))?;
     Ok(dir)
+}
+
+/// What project deletion does with the artifacts folder.
+#[must_use]
+pub enum ArtifactCleanup {
+    Keep,
+    PruneIfEmpty(PathBuf),
+    DeleteAll(PathBuf),
+}
+
+impl ArtifactCleanup {
+    pub fn apply(self) -> Result<()> {
+        match self {
+            Self::Keep => Ok(()),
+            Self::PruneIfEmpty(dir) => {
+                let _ = std::fs::remove_dir(dir);
+                Ok(())
+            }
+            Self::DeleteAll(dir) => std::fs::remove_dir_all(&dir).map_err(|error| {
+                anyhow!("Could not delete artifacts at {}: {error}", dir.display())
+            }),
+        }
+    }
+}
+
+pub fn plan_project_artifact_cleanup(
+    project: &LocalProject,
+    delete_artifacts: bool,
+    projects: &[LocalProject],
+) -> Result<ArtifactCleanup> {
+    plan_artifact_cleanup_at(
+        &files_dir(project),
+        delete_artifacts,
+        projects.iter().map(|project| Path::new(&project.repo_path)),
+    )
+}
+
+fn plan_artifact_cleanup_at<'a>(
+    dir: &Path,
+    delete_artifacts: bool,
+    repositories: impl Iterator<Item = &'a Path>,
+) -> Result<ArtifactCleanup> {
+    let metadata = match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ArtifactCleanup::Keep)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
+        if !delete_artifacts {
+            return Ok(ArtifactCleanup::Keep);
+        }
+        return Err(anyhow!(
+            "The artifacts folder is a symbolic link. Keep artifacts or remove it manually."
+        ));
+    }
+    let canonical_dir = crate::paths::canonicalize(dir)?;
+    for repository in repositories {
+        let repository = match crate::paths::canonicalize(repository) {
+            Ok(repository) => repository,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if !delete_artifacts => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if repository.starts_with(&canonical_dir) {
+            if !delete_artifacts {
+                return Ok(ArtifactCleanup::Keep);
+            }
+            return Err(anyhow!("The artifacts folder contains a project source folder. Keep artifacts to preserve it."));
+        }
+    }
+    Ok(if delete_artifacts {
+        ArtifactCleanup::DeleteAll(dir.to_path_buf())
+    } else {
+        ArtifactCleanup::PruneIfEmpty(dir.to_path_buf())
+    })
 }
 
 /// Relative, no `..`/`.` segments, no backslashes — a requested path can't
@@ -112,17 +190,21 @@ fn followed_metadata(
 /// Check and use are separate syscalls, so a link swapped in between could
 /// still escape — accepted: the API is localhost-only and the artifacts dir is
 /// written by the same user it would expose.
-fn resolve_contained(base: &Path, rel_path: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_contained(base: &Path, rel_path: &str) -> Result<PathBuf> {
     if !is_safe_rel_path(rel_path) {
         return Err(anyhow!("invalid file path: {rel_path}"));
     }
     let canonical_base = crate::paths::canonicalize(base)
-        .map_err(|e| anyhow!("Could not resolve {}: {}", base.display(), e))?;
+        .with_context(|| format!("Could not resolve {}", base.display()))?;
     let path = canonical_base.join(rel_path);
     let canonical = crate::paths::canonicalize(&path)
-        .map_err(|e| anyhow!("Could not read {}: {}", path.display(), e))?;
+        .with_context(|| format!("Could not read {}", path.display()))?;
     if !canonical.starts_with(&canonical_base) {
-        return Err(anyhow!("path escapes the artifacts directory: {rel_path}"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("path escapes the artifacts directory: {rel_path}"),
+        )
+        .into());
     }
     Ok(canonical)
 }
@@ -323,7 +405,7 @@ fn mtime_ms(md: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn is_ignored(name: &str) -> bool {
+pub(super) fn is_ignored(name: &str) -> bool {
     name.starts_with('.') || IGNORED.contains(&name)
 }
 
@@ -406,6 +488,14 @@ pub fn file_path(project: &LocalProject, rel_path: &str) -> Result<PathBuf> {
     resolve_contained(&files_dir(project), rel_path)
 }
 
+pub(crate) fn artifact_version(size: u64, modified: SystemTime) -> String {
+    let nanos = match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    };
+    format!("{size}-{nanos}")
+}
+
 /// Delete a file or folder in the artifacts dir.
 ///
 /// The final component is deleted literally — a symlink is removed, never
@@ -417,7 +507,9 @@ pub fn delete_entry(project: &LocalProject, rel_path: &str) -> Result<()> {
     }
     let base = files_dir(project);
     let parent = match rel_path.rsplit_once('/') {
-        Some((parent_rel, _)) => resolve_contained(&base, parent_rel)?,
+        Some((parent_rel, _)) => {
+            resolve_contained(&base, parent_rel).map_err(|error| anyhow!("{error:#}"))?
+        }
         None => crate::paths::canonicalize(&base)
             .map_err(|e| anyhow!("Could not resolve {}: {}", base.display(), e))?,
     };
@@ -468,8 +560,98 @@ fn hash_dir(base: &Path, dir: &Path, hasher: &mut DefaultHasher, seen: &mut usiz
             hash_dir(base, &entry.path(), hasher, seen);
         } else {
             md.len().hash(hasher);
-            mtime_ms(&md).hash(hasher);
+            md.modified().ok().hash(hasher);
         }
+    }
+}
+
+#[cfg(test)]
+mod project_cleanup_tests {
+    use super::*;
+
+    fn cleanup_artifacts_at<'a>(
+        dir: &Path,
+        delete_artifacts: bool,
+        repositories: impl Iterator<Item = &'a Path>,
+    ) -> Result<()> {
+        plan_artifact_cleanup_at(dir, delete_artifacts, repositories)?.apply()
+    }
+
+    #[test]
+    fn artifacts_require_opt_in_but_empty_folders_are_pruned() {
+        let root =
+            std::env::temp_dir().join(format!("orx-artifact-cleanup-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("artifacts");
+        let repo = root.join("repository");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let repositories = || std::iter::once(repo.as_path());
+        std::fs::write(dir.join("report.md"), "keep my report").unwrap();
+
+        cleanup_artifacts_at(&dir, false, repositories()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("report.md")).unwrap(),
+            "keep my report"
+        );
+        cleanup_artifacts_at(&dir, true, repositories()).unwrap();
+        assert!(!dir.exists());
+        assert!(repo.is_dir());
+        cleanup_artifacts_at(&dir, true, repositories()).unwrap();
+
+        std::fs::create_dir(&dir).unwrap();
+        cleanup_artifacts_at(&dir, false, repositories()).unwrap();
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keeping_artifacts_does_not_require_unrelated_repositories_to_resolve() {
+        let root =
+            std::env::temp_dir().join(format!("orx-artifact-unresolved-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("artifacts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = root.join("invalid\0repository");
+        std::fs::write(dir.join("report.md"), "keep").unwrap();
+        cleanup_artifacts_at(&dir, false, std::iter::once(repo.as_path())).unwrap();
+        assert!(dir.join("report.md").is_file());
+        assert!(cleanup_artifacts_at(&dir, true, std::iter::once(repo.as_path())).is_err());
+        assert!(dir.join("report.md").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn artifacts_never_remove_a_registered_source_folder() {
+        let dir =
+            std::env::temp_dir().join(format!("orx-artifact-source-{}", uuid::Uuid::new_v4()));
+        let nested_repo = dir.join("another-project");
+        std::fs::create_dir_all(&nested_repo).unwrap();
+        for repo in [&dir, &nested_repo] {
+            cleanup_artifacts_at(&dir, false, std::iter::once(repo.as_path())).unwrap();
+            assert!(cleanup_artifacts_at(&dir, true, std::iter::once(repo.as_path())).is_err());
+            assert!(repo.is_dir());
+        }
+        std::fs::remove_dir(&nested_repo).unwrap();
+        cleanup_artifacts_at(&dir, false, std::iter::once(dir.as_path())).unwrap();
+        assert!(
+            dir.is_dir(),
+            "even an empty registered source folder must be kept"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_cleanup_rejects_symlinks_and_keeps_their_targets() {
+        let root = std::env::temp_dir().join(format!("orx-artifact-link-{}", uuid::Uuid::new_v4()));
+        let target = root.join("target");
+        let link = root.join("artifacts");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("report.md"), "safe").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        cleanup_artifacts_at(&link, false, std::iter::empty()).unwrap();
+        assert!(cleanup_artifacts_at(&link, true, std::iter::empty()).is_err());
+        assert!(target.join("report.md").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

@@ -7,6 +7,7 @@
 // opportunity the textarea doesn't have, which desyncs the two layers.
 // Token colors apply under a `.file-view` ancestor (see CodeView).
 import { useLayoutEffect, useMemo, useRef } from "react";
+import { useHotkey } from "@tanstack/react-hotkeys";
 import {
   CODE_GUTTER_CLASS_NAME,
   CODE_TEXT_CLASS_NAME,
@@ -62,6 +63,23 @@ export function CodeEditor({
     const ta = taRef.current;
     if (ta && overlayRef.current) overlayRef.current.scrollTop = ta.scrollTop;
   };
+
+  // The overlay stops where the textarea's scrollbar starts, so both wrap at the
+  // same column. WebKit ignores `scrollbar-gutter` on the overflow-hidden overlay.
+  useLayoutEffect(() => {
+    const ta = taRef.current;
+    const overlay = overlayRef.current;
+    if (!ta || !overlay) return;
+    const measure = () => {
+      overlay.style.insetInlineEnd = `${ta.offsetWidth - ta.clientWidth}px`;
+      overlay.scrollTop = ta.scrollTop;
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(ta);
+    return () => observer.disconnect();
+  }, []);
+
   const initialScroll = useRef(scrollPosition);
   useLayoutEffect(() => {
     const ta = taRef.current;
@@ -95,13 +113,10 @@ export function CodeEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path, scrollRequest]);
 
+  useHotkey("Mod+S", onSave, { target: taRef, enabled: !readOnly });
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (readOnly) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      onSave();
-      return;
-    }
     if (e.key === "Tab") {
       e.preventDefault();
       const ta = e.currentTarget;
@@ -115,9 +130,7 @@ export function CodeEditor({
     }
   };
 
-  // Both layers must reserve the scrollbar, or the textarea is narrower than the
-  // overlay on classic-scrollbar platforms and the two wrap at different columns.
-  const layerClassName = `absolute inset-0 m-0 py-3.5 pe-4 ${CODE_TEXT_CLASS_NAME} ${CODE_WRAP_CLASS_NAME} [scrollbar-gutter:stable]`;
+  const layerClassName = `absolute inset-0 m-0 py-3.5 pe-4 ${CODE_TEXT_CLASS_NAME} ${CODE_WRAP_CLASS_NAME}`;
 
   return (
     <div className={`file-view-editwrap relative h-full min-h-0 ${CODE_TEXT_CLASS_NAME}`}>
@@ -152,7 +165,8 @@ export function CodeEditor({
       </div>
       <textarea
         ref={taRef}
-        className={`file-view-editarea ${layerClassName} overflow-y-auto overflow-x-hidden resize-none border-0 bg-transparent text-transparent caret-text outline-none`}
+        aria-label={path}
+        className={`file-view-editarea ${layerClassName} [scrollbar-gutter:stable] overflow-y-auto overflow-x-hidden resize-none border-0 bg-transparent text-transparent caret-text outline-none`}
         style={{ paddingInlineStart: `${codeCh}ch` }}
         value={value}
         onChange={(e) => {

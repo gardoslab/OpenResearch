@@ -534,19 +534,19 @@ async fn daily(project: &LocalProject, due: &Due) -> Result<Outcome> {
         (row, context)
     };
 
-    let text = match crate::local::starter::resolve_agent().await {
+    let text = match crate::local::starter::resolve_agent(None).await {
         Some(agent) => match crate::local::harness::chat_harness(&agent.harness) {
-            Some(harness) => {
-                harness
-                    .one_shot(OneShot {
-                        system: DAILY_SYSTEM,
-                        prompt: &daily_prompt(project, &context),
-                        quality: OneShotQuality::Standard,
-                        model: agent.effective_model(),
-                        timeout: DAILY_TIMEOUT,
-                    })
-                    .await
-            }
+            Some(harness) => harness
+                .one_shot(OneShot {
+                    profile: agent.profile.as_deref(),
+                    system: DAILY_SYSTEM,
+                    prompt: &daily_prompt(project, &context),
+                    quality: OneShotQuality::Standard,
+                    model: agent.effective_model(),
+                    timeout: DAILY_TIMEOUT,
+                })
+                .await
+                .ok(),
             None => None,
         },
         None => None,
@@ -598,7 +598,7 @@ async fn start_weekly(project: &LocalProject, due: &Due) -> Result<Outcome> {
             return Ok(Outcome::Skipped);
         }
     }
-    let Some(agent) = crate::local::starter::resolve_agent().await else {
+    let Some(agent) = crate::local::starter::resolve_agent(None).await else {
         return Ok(Outcome::Failed);
     };
     let store = Store::open()?;
@@ -617,10 +617,12 @@ async fn start_weekly(project: &LocalProject, due: &Due) -> Result<Outcome> {
             });
     let title = format!("{} \u{b7} {}", due.title, project.name);
     let session = StoredChatSession {
+        profile_id: agent.profile.clone(),
         id: format!("chat_{}", uuid::Uuid::new_v4()),
         project_id: project.id.clone(),
         harness: agent.harness.clone(),
         native_session_id: None,
+        native_fork_at: None,
         title: Some(title),
         title_source: Some("user".to_string()),
         model: agent.model.clone(),
@@ -634,7 +636,8 @@ async fn start_weekly(project: &LocalProject, due: &Due) -> Result<Outcome> {
         bootstrap_context: None,
         goal: None,
         active_leaf_id: None,
-        parent_session_id: None,
+        side_parent_session_id: None,
+        side_parent_leaf_id: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };
@@ -668,13 +671,41 @@ async fn advance_weekly(chat: &Arc<ChatHost>) -> Result<()> {
             let prompt = weekly_prompt(&project, &due, &context);
             (project, prompt, record_brief)
         };
-        let Some(guard) = TurnGuard::claim_hidden(chat, &session_id).await else {
+        let Some(guard) = TurnGuard::claim_idle(
+            chat,
+            &session_id,
+            super::TurnState::Reserved { turn_id: None },
+        )
+        .await
+        else {
             continue;
         };
         chat.emit_session(Store::open()?.get_chat_session(&session_id)?)
             .await;
         let started = chat
-            .send_spawn_task(&session_id, prompt, record_brief, guard)
+            .send_message_showing(
+                &session_id,
+                super::SendTurnRequest {
+                    messages: vec![super::AnnotatedText {
+                        text: prompt.clone(),
+                        annotations: Vec::new(),
+                    }],
+                    prepared_input: None,
+                    replace_settings: false,
+                    transcript: super::TranscriptDisplay {
+                        text: Some(prompt),
+                        annotations: None,
+                        orx: Vec::new(),
+                        record_user_message: record_brief,
+                    },
+                    overrides: super::TurnOverrides::default(),
+                    images: super::TurnAttachments::Uploaded(Vec::new()),
+                    admission: super::TurnAdmission::Preclaimed(guard),
+                    client_turn_id: None,
+                    request_hash: None,
+                    continuation: false,
+                },
+            )
             .await;
         let store = Store::open()?;
         match started {

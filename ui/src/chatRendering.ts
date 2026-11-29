@@ -1,19 +1,163 @@
 import type { ChatMessage, ChatPart, ChatSession } from "./api";
+import { LOCAL_ERROR_PART_ID } from "./queries/chatState.ts";
 
-export function pendingQuestionId(
-  messages: ChatMessage[],
-  harness: ChatSession["harness"] | undefined,
-  busy: boolean,
-): string | null {
-  if (harness !== "claude-code" && harness !== "codex" && harness !== "opencode") return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    for (const part of messages[i].parts) {
-      if (part.type !== "prompt" || part.prompt?.resolved || part.prompt?.kind !== "question") continue;
-      if (part.prompt.nativeId && !busy) return null;
-      return part.id;
+export function isParentUpdate(part: ChatPart): boolean {
+  return part.tool?.toLowerCase() === "subagenthandback" || part.tool === "subagent" && part.state?.input?.kind === "interacted"
+    && part.id.includes(":") && !part.children?.length;
+}
+
+export function parentUpdateText(part: ChatPart): string | null {
+  const message = part.state?.input?.message;
+  return isParentUpdate(part) && typeof message === "string" && message.trim() ? message : null;
+}
+
+export function agentTranscript(messages: ChatMessage[], eventId: string): ChatPart | null {
+  const events: ChatPart[] = [];
+  function collect(parts: ChatPart[]) {
+    for (const part of parts) {
+      events.push(part);
+      if (part.children) collect(part.children);
     }
   }
-  return null;
+  for (const message of messages) collect(message.parts);
+  const selected = events.find((part) => part.id === eventId);
+  if (!selected) return null;
+  if (isParentUpdate(selected)) return selected;
+  const threadIds = (part: ChatPart): string[] => {
+    const ids = part.state?.input?.agentThreadIds;
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+  };
+  const targets = threadIds(selected);
+  if (targets.length === 0) return selected;
+  const belongsToAgent = (part: ChatPart) => targets.some((id) => part.id.startsWith(`${id}:`));
+  const related = events.filter((part) => part === selected
+    || threadIds(part).some((id) => targets.includes(id))
+    || part.children?.some(belongsToAgent));
+  const children = new Map<string, ChatPart>();
+  for (const event of related) {
+    for (const child of event.children ?? []) {
+      if (belongsToAgent(child)) children.set(child.id, child);
+    }
+  }
+  const latest = related.at(-1) ?? selected;
+  return {
+    ...selected,
+    state: latest.state && {
+      ...latest.state,
+      status: related.some((event) => event.state?.status === "running") ? "running" : latest.state.status,
+    },
+    children: [...children.values()],
+  };
+}
+
+export function hasPendingInput(messages: ChatMessage[], busy: boolean): boolean {
+  return messages.some((message) => message.parts.some((part) => {
+    const prompt = part.prompt;
+    return part.type === "prompt" && prompt && !prompt.resolved
+      && (prompt.nativeId ? busy : prompt.kind === "question");
+  }));
+}
+
+export interface QuestionReplies {
+  textById: ReadonlyMap<string, string>;
+  questionById: ReadonlyMap<string, string>;
+  prompts: ReadonlySet<string>;
+}
+
+// Codex stores async replies with a question preamble intended for the agent.
+export function questionReplies(messages: ChatMessage[]): QuestionReplies {
+  const textById = new Map<string, string>();
+  const questionById = new Map<string, string>();
+  const prompts = new Set<string>();
+  const pending = new Map<string, { id: string; answer: string; question: string }>();
+  // A held card an agent answered is followed by that chat's steered answer.
+  const answeredBy = new Map<string, string>();
+  const originalQuestions = new Map<string, string>();
+  for (const part of messages.flatMap((message) => message.parts)) {
+    const questions = part.type === "tool" && part.state?.input?.questions;
+    if (!Array.isArray(questions)) continue;
+    for (const question of questions) {
+      if (question && typeof question === "object" && "header" in question && typeof question.header === "string"
+        && "question" in question && typeof question.question === "string") {
+        originalQuestions.set(`${question.header}\n\n${question.question}`, question.question);
+      }
+    }
+  }
+  const matchReply = (id: string, text: string) => {
+    const reply = pending.get(text);
+    if (!reply) return;
+    textById.set(id, reply.answer);
+    questionById.set(id, reply.question);
+    prompts.add(reply.id);
+    pending.delete(text);
+  };
+  for (const message of messages) {
+    if (message.role === "user") {
+      matchReply(message.id, message.parts.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n"));
+      continue;
+    }
+    for (const part of message.parts) {
+      const prompt = part.prompt;
+      if (prompt?.kind === "question" && prompt.question) {
+        questionById.set(part.id, originalQuestions.get(prompt.question) ?? prompt.question);
+      }
+      if (part.type === "prompt" && prompt?.resolved && prompt.nativeId && prompt.answeredBy) {
+        answeredBy.set(prompt.answeredBy, part.id);
+      } else if (part.type === "prompt" && prompt?.kind === "question" && prompt.resolved && !prompt.nativeId && prompt.question) {
+        const answer = [(prompt.answers ?? []).join(", "), prompt.note].filter(Boolean).join("\n\n");
+        if (answer) pending.set(`In response to: ${prompt.question}\n\n${answer}`, { id: part.id, answer, question: prompt.question });
+      } else if (part.type === "steer" && part.orx?.from && answeredBy.has(part.orx.from)) {
+        prompts.add(answeredBy.get(part.orx.from)!);
+        answeredBy.delete(part.orx.from);
+      } else if (part.type === "steer" && part.text) {
+        matchReply(part.id, part.text);
+      }
+    }
+  }
+  return { textById, questionById, prompts };
+}
+
+const questionsInTurn = new WeakMap<ChatMessage, { cards: ChatMessage[]; message: ChatMessage }>();
+
+/** Claude's held question cards ride their own messages; each takes the place of the tool call that asked it. */
+export function questionsInPlace(messages: ChatMessage[]): ChatMessage[] {
+  const toolOwners = new Map<string, ChatMessage>();
+  const cardsByTool = new Map<string, ChatMessage[]>();
+  const cardsByTurn = new Map<ChatMessage, ChatMessage[]>();
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (part.type === "tool") toolOwners.set(part.id, message);
+    }
+  }
+  for (const message of messages) {
+    const [only, ...rest] = message.parts;
+    const isCard = rest.length === 0 && only?.prompt?.kind === "question" && only.id.startsWith("perm_");
+    // One question of a batch is `perm_{toolId}_{index}`.
+    const cardId = isCard ? only.id.slice("perm_".length) : "";
+    const toolId = toolOwners.has(cardId) ? cardId : cardId.replace(/_\d+$/, "");
+    const turn = isCard ? toolOwners.get(toolId) : undefined;
+    if (turn) {
+      cardsByTool.set(toolId, [...(cardsByTool.get(toolId) ?? []), message]);
+      cardsByTurn.set(turn, [...(cardsByTurn.get(turn) ?? []), message]);
+    }
+  }
+  if (cardsByTurn.size === 0) return messages;
+
+  const folded = new Set([...cardsByTurn.values()].flat());
+  return messages.flatMap((message) => {
+    if (folded.has(message)) return [];
+    const cards = cardsByTurn.get(message);
+    if (!cards) return [message];
+    const cached = questionsInTurn.get(message);
+    if (cached?.cards.length === cards.length && cached.cards.every((card, index) => card === cards[index])) return [cached.message];
+    const parts = message.parts.flatMap((part) => {
+      const asked = part.type === "tool" ? cardsByTool.get(part.id) : undefined;
+      return asked ? asked.map((card) => card.parts[0]) : [part];
+    });
+    const turn = { ...message, parts };
+    questionsInTurn.set(message, { cards, message: turn });
+    return [turn];
+  });
 }
 
 /** Whether a part paints anything in the transcript. */
@@ -31,7 +175,7 @@ export function partIsVisible(part: ChatPart, activePermissionId?: string | null
   }
   // Hidden reasoning must not displace a visible tool tail during brief thinking bursts.
   if (part.type === "reasoning") return false;
-  if (part.type === "text") return Boolean(part.text);
+  if (part.type === "text") return Boolean(part.text) || Boolean(part.orx);
   return true;
 }
 
@@ -64,6 +208,25 @@ function countOpenSubagentParts(parts: ChatPart[]): number {
     if (part.children?.length) count += countOpenSubagentParts(part.children);
   }
   return count;
+}
+
+export function withoutDuplicateTurnError(parts: ChatPart[], turnStatus: ChatPart | undefined): ChatPart[] {
+  const last = parts.at(-1);
+  return turnStatus?.id === "turn-recovery" && last?.type === "tool" && (last.tool === "error" || last.tool === "api_error")
+    && last.state?.error && last.state.error === turnStatus.state?.error ? parts.slice(0, -1) : parts;
+}
+
+export function splitResponseTurn(message: ChatMessage) {
+  const usageLimit = message.parts.find((part) => part.type === "tool" && isUsageLimitPart(part));
+  const turnStatus = message.parts.find(isTurnStatusPart) ?? usageLimit;
+  const turnParts = message.parts.filter((part) => part !== turnStatus && !(usageLimit && isUsageLimitPart(part)));
+  const regularParts = withoutDuplicateTurnError(turnParts, turnStatus);
+  return {
+    message: { ...message, parts: regularParts },
+    turnStatus,
+    usageLimit,
+    temporaryApiError: regularParts.length < turnParts.length && turnParts.at(-1)?.tool === "api_error",
+  };
 }
 
 /** The last visible part, when it is a non-errored tool. */
@@ -109,12 +272,8 @@ export function unreadAfterBusyChange(
   return next;
 }
 
-export function splitTurnParts(parts: ChatPart[], streaming: boolean): { work: ChatPart[]; answer: ChatPart[] } {
-  // Keep unanswered prompts in the visible conversation.
-  if (parts.some((part) => part.type === "prompt" && !part.prompt?.resolved)) {
-    return { work: [], answer: parts };
-  }
-  let finalIndex = parts.findIndex((part) => part.type === "text" && part.phase === "final_answer");
+function finalAnswerIndex(parts: ChatPart[], streaming: boolean): number {
+  let finalIndex = parts.findIndex((part) => part.type === "text" && part.phase === "final_answer" && (streaming || partIsVisible(part)));
   if (finalIndex < 0 && !streaming && !parts.some((part) => part.phase)) {
     // Older transcripts have no phase: only the trailing text can be the answer.
     for (let index = parts.length - 1; index >= 0; index--) {
@@ -124,9 +283,104 @@ export function splitTurnParts(parts: ChatPart[], streaming: boolean): { work: C
       if (part.text) finalIndex = index;
     }
   }
+  return finalIndex;
+}
+
+export function splitTurnParts(parts: ChatPart[], streaming: boolean): { work: ChatPart[]; answer: ChatPart[] } {
+  // Keep unanswered prompts in the visible conversation.
+  if (parts.some((part) => part.type === "prompt" && !part.prompt?.resolved)) {
+    return { work: [], answer: parts };
+  }
+  const finalIndex = finalAnswerIndex(parts, streaming);
   return finalIndex < 0 || (!streaming && !parts.slice(finalIndex).some((part) => partIsVisible(part))) || !parts.slice(0, finalIndex).some((part) => partIsVisible(part))
     ? { work: [], answer: parts }
     : { work: parts.slice(0, finalIndex), answer: parts.slice(finalIndex) };
+}
+
+export function groupResponseMessages(messages: ChatMessage[], previousGroups: ChatMessage[][] = []): ChatMessage[][] {
+  const groups: ChatMessage[][] = [];
+  for (const message of messages) {
+    const previous = groups.at(-1);
+    const providerChanged = message.parts.some((part) => part.tool === "provider_switch")
+      || previous?.[0].parts.some((part) => part.tool === "provider_switch");
+    if (message.role === "assistant" && previous?.[0].role === "assistant" && !providerChanged
+      && message.parts[0]?.id !== LOCAL_ERROR_PART_ID
+      && finalAnswerIndex(previous[previous.length - 1].parts, false) < 0) {
+      previous.push(message);
+    } else {
+      groups.push([message]);
+    }
+  }
+  return groups.map((group, index) => {
+    const previous = previousGroups[index];
+    return previous?.length === group.length && group.every((message, i) => message === previous[i])
+      ? previous : group;
+  });
+}
+
+export function splitResponseParts(messages: ChatMessage[], streaming: boolean, replies?: QuestionReplies) {
+  const questions = messages.flatMap((message) => message.parts.filter((part) => part.prompt?.kind === "question"));
+  // A standalone approval would otherwise displace the answer and collapse the activity above it.
+  const approvals: ChatPart[] = [];
+  const responseMessages = messages.flatMap((original) => {
+    let hasApproval = false;
+    const parts = original.parts.filter((part) => {
+      if (part.type === "prompt" && part.prompt?.kind === "permission") {
+        hasApproval = true;
+        if (partIsVisible(part)) approvals.push(part);
+        return false;
+      }
+      if (part.type !== "tool" || !["question", "askuserquestion", "request_user_input", "request_user_input_async"].includes(part.tool?.toLowerCase() ?? "")) return true;
+      const asked = part.state?.input?.questions;
+      if (!Array.isArray(asked) || asked.length === 0) return true;
+      const represented = asked.every((item) => {
+        if (!item || typeof item !== "object") return false;
+        const text = "question" in item ? item.question : "title" in item ? item.title : undefined;
+        return typeof text === "string" && questions.some((question) => question.prompt?.question?.split(/\n\s*\n/).includes(text));
+      });
+      return !represented || (part.state?.status === "error" && part.state.error !== "The user dismissed this question");
+    });
+    return hasApproval && parts.length === 0 ? [] : [{ ...original, parts }];
+  });
+  const turns = responseMessages.map((message, index) => {
+    const active = streaming && index === responseMessages.length - 1;
+    const split = splitTurnParts(message.parts, active);
+    // A continuation's commentary belongs to activity until it has an answer.
+    // A message the user wrote into it stays visible with what follows.
+    if (responseMessages.length > 1 && active && !message.parts.some((part) =>
+      (part.type === "text" && part.phase === "final_answer" && Boolean(part.text))
+      || (part.type === "prompt" && !part.prompt?.resolved))) {
+      const steer = message.parts.findIndex((part) => part.type === "steer");
+      return steer < 0
+        ? { message, work: message.parts, answer: [] }
+        : { message, work: message.parts.slice(0, steer), answer: message.parts.slice(steer) };
+    }
+    return { message, ...split };
+  });
+  const current = [...turns].reverse().find((turn) => turn.answer.some((part) => partIsVisible(part)));
+  const work = turns.map((turn) => ({
+    id: turn.message.id,
+    parts: turn === current ? turn.work : [...turn.work, ...turn.answer],
+  }));
+  // Once the turn ends, a question stays in the activity between where it was asked and the agent's reply to it.
+  const answeredQuestion = (part: ChatPart) => streaming && ((part.type === "steer" && replies?.textById.has(part.id)) || (part.type === "prompt"
+    && part.prompt?.kind === "question" && part.prompt.resolved
+    && ((part.prompt.answers?.length ?? 0) > 0 || Boolean(part.prompt.note) || part.prompt.approved === false)));
+  return {
+    // In the order asked: a question answered after `current` follows it.
+    answer: [
+      ...turns.flatMap((turn, index) => [
+        ...work[index].parts.filter(answeredQuestion),
+        ...(turn === current ? turn.answer : []),
+      ]),
+      ...approvals,
+    ],
+    answerMessageId: current?.message.id,
+    work: work.map((turn) => ({
+      ...turn,
+      parts: turn.parts.filter((part) => !answeredQuestion(part)),
+    })).filter((turn) => turn.parts.some((part) => partIsVisible(part))),
+  };
 }
 
 function textPartsText(parts: ChatPart[]): string {
@@ -176,25 +430,28 @@ export function transcriptFileName(title: string): string {
   return `${slug || "chat"}.md`;
 }
 
+const isModelAccessLimit = (error: string) =>
+  /^(?:(?:ActionRequiredError:\s*)?Named models unavailable\b|ZCode turn failed:\s*1113\b)/i.test(error.trim());
+
+// Older Claude transcripts stored the synthetic quota notice as text and errors.
+const isClaudeQuotaNotice = (text: string) =>
+  (/^(?:claude: )?you(?:'ve| have) reached your .+ limit\./i.test(text.trim()) && text.includes("claude.ai/settings/usage"))
+  || /^(?:claude: )?you(?:'ve| have) hit your session limit · resets /i.test(text.trim());
+
 export function isModelAccessLimitPart(part: ChatPart): boolean {
-  return part.type === "tool" && part.tool === "error"
-    && /^(?:ActionRequiredError:\s*)?Named models unavailable\b/i.test(part.state?.error?.trim() ?? "");
+  return part.type === "tool" && part.tool === "error" && isModelAccessLimit(part.state?.error ?? "");
+}
+
+/** Whether a turn's failure means the account ran out of usage or model access. */
+export function isUsageLimitError(errorKind: unknown, error: string): boolean {
+  return errorKind === "claude_usage_limit" || errorKind === "claude_limit_terminal"
+    || isModelAccessLimit(error) || isClaudeQuotaNotice(error)
+    || /usageLimitExceeded|rateLimitExceeded|insufficient_quota|(?:usage|rate|session) limit|(?:exceeded|exhausted) (?:your |the |current )*quota|insufficient (?:credits|balance)|(?:credit|quota)[ _-](?:exhausted|exceeded)/i.test(error);
 }
 
 export function isUsageLimitPart(part: ChatPart): boolean {
-  if (isModelAccessLimitPart(part)) return true;
-  // "claude_limit_terminal" unifies both detection paths (a structured
-  // rate-limit signal and a generic result error whose text just happens to
-  // describe one) once the backend recognizes the message — see
-  // `apply_usage_limit_failure` in harness/claude.rs. "claude_usage_limit"
-  // is kept for transcripts recorded before that unification.
+  if (part.type === "tool" && part.tool === "error") return isUsageLimitError(part.state?.input?.errorKind, part.state?.error ?? "");
   if (part.state?.input?.errorKind === "claude_usage_limit"
     || part.state?.input?.errorKind === "claude_limit_terminal") return true;
-  const text = part.type === "text" ? part.text : part.tool === "error" ? part.state?.error : null;
-  if (part.type === "tool" && part.tool === "error" && text
-    && /usageLimitExceeded|rateLimitExceeded|insufficient_quota|(?:usage|rate|session) limit|(?:exceeded|exhausted) (?:your |the |current )*quota|insufficient (?:credits|balance)|(?:credit|quota)[ _-](?:exhausted|exceeded)/i.test(text)) return true;
-  // Older Claude transcripts stored the synthetic quota notice as text and errors.
-  return Boolean(text && ((/^(?:claude: )?you(?:'ve| have) reached your .+ limit\./i.test(text.trim())
-    && text.includes("claude.ai/settings/usage"))
-    || /^(?:claude: )?you(?:'ve| have) hit your session limit · resets /i.test(text.trim())));
+  return part.type === "text" && Boolean(part.text && isClaudeQuotaNotice(part.text));
 }

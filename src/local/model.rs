@@ -20,8 +20,14 @@ pub struct LocalProject {
     /// Local repository path.
     pub repo_path: String,
     pub run_command: Option<String>,
-    /// arXiv id the project starts from (versionless, e.g. `2401.12345`).
+    /// arXiv or alphaXiv paper id the project starts from (versionless, e.g. `2401.12345`).
     pub paper_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<serde_json::Value>,
+    /// The tool call id of the agent proposal the user created it from; `""` when
+    /// made without one, `None` when not known, as from an older orx or dashboard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -33,6 +39,17 @@ impl LocalProject {
 
     pub fn has_github_repository(&self) -> bool {
         !self.github_owner.trim().is_empty() && !self.github_repo.trim().is_empty()
+    }
+
+    /// A chat without a project yet: orx keeps its repository until the user
+    /// names the project and gives it a folder of its own.
+    pub fn is_scratch(&self) -> bool {
+        std::path::Path::new(&self.repo_path).starts_with(super::projects::scratch_root())
+    }
+
+    /// A scratch project nobody has named: it has no icon or title of its own and goes with its last chat.
+    pub fn is_unnamed_scratch(&self) -> bool {
+        self.is_scratch() && self.name == super::projects::UNNAMED_SCRATCH
     }
 
     pub fn github_url(&self) -> Option<String> {
@@ -59,6 +76,18 @@ impl LocalProject {
             paper_id: row.get(9)?,
             created_at: row.get(10)?,
             updated_at: row.get(11)?,
+            icon: row
+                .get::<_, Option<String>>(12)?
+                .map(|json| serde_json::from_str(&json))
+                .transpose()
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        12,
+                        rusqlite::types::Type::Text,
+                        error.into(),
+                    )
+                })?,
+            proposal: row.get(13)?,
         })
     }
 }
@@ -82,6 +111,7 @@ pub struct LocalExperiment {
     /// Chat session that created this experiment. NULL for dashboard-created,
     /// legacy and out-of-session rows. Immutable once stamped.
     pub chat_session_id: Option<String>,
+    pub archived: bool,
 }
 
 impl LocalExperiment {
@@ -100,6 +130,7 @@ impl LocalExperiment {
             created_at: row.get(9)?,
             updated_at: row.get(10)?,
             chat_session_id: row.get(11)?,
+            archived: row.get(12)?,
         })
     }
 

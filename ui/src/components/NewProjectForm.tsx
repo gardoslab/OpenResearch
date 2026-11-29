@@ -1,32 +1,20 @@
-import { useQuery, useMutation } from "@tanstack/react-query";
-import { queryClient } from "../queries/client";
-import {
-  githubAccountQuery,
-  githubProjectRepoPreviewQuery,
-  githubRepoLookupQuery,
-  repoAccessQuery,
-  getProjectPathStatusQuery,
-  resolvePaperQuery,
-  searchPapersQuery,
-} from "../queries/projects";
-import { getProjectDefaultsQuery } from "../queries/settings";
+import { Fragment, useContext, useEffect, useRef, useState } from "react";
+import { WorkspaceDomContext } from "../WorkspaceDom";
+import { useWorkspace } from "../workspace";
+import { useQuery } from "@tanstack/react-query";
+import { mutCreateProject } from "../queries/projects";
+
 import { m } from "../paraglide/messages.js";
 import { getLocale } from "../paraglide/runtime.js";
 import { ltr } from "../i18n";
-import { Fragment, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, CircleAlert, FolderOpen } from "lucide-react";
-import {
-  createProject,
-  pickProjectFolder,
-  type PaperHit,
-  type Project,
-  type ResolvedPaper,
-  prewarmStarterPrompts,
-} from "../api";
-import { Button } from "./ui";
-import { PaperTitle } from "./PaperTitle";
 
-function useDebouncedValue(value: string, delay: number) {
+import { ChevronDown, ChevronRight, CircleAlert, FolderOpen } from "lucide-react";
+import { type PaperHit, type Project, type ResolvedPaper, type AgentSelection } from "../api";
+import { Button, SEGMENTED_CLASS_NAME } from "./ui";
+import { PaperTitle } from "./PaperTitle";
+import { defaultSelection } from "./ModelPicker";
+
+export function useDebouncedValue(value: string, delay: number) {
   const [debounced, setDebounced] = useState(value);
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(value), delay);
@@ -35,7 +23,10 @@ function useDebouncedValue(value: string, delay: number) {
   return debounced;
 }
 
-function slugify(text: string, maxLength?: number): string {
+/** Where a new project's folder goes unless the user picks one. */
+export const defaultProjectPath = (name: string) => name.trim() ? `~/OpenResearch/${slugify(name, 48)}` : "";
+
+export function slugify(text: string, maxLength?: number): string {
   const slug = text
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
@@ -65,7 +56,6 @@ function displayRepository(url: string): string {
 }
 
 type Mode = "blank" | "folder" | "paper" | "github";
-const MODES: Mode[] = ["blank", "folder", "paper", "github"];
 type ProjectDraft = {
   name: string;
   nameTouched: boolean;
@@ -73,16 +63,53 @@ type ProjectDraft = {
   pathTouched: boolean;
 };
 
+const MODE_LABELS: Record<Mode, () => string> = {
+  blank: m.new_project_form_blank_project,
+  folder: m.new_project_form_existing_folder,
+  paper: m.new_project_form_from_a_paper,
+  github: m.new_project_form_from_github,
+};
+
 export function NewProjectForm({
   onCreated,
   onCancel,
   remote = false,
+  preferredAgent,
+  initialPaperId,
+  modes = ["blank", "folder", "paper", "github"],
 }: {
   onCreated: (project: Project, githubPublicationError: string | null) => void;
   onCancel?: () => void;
   remote?: boolean;
+  preferredAgent: AgentSelection | null;
+  initialPaperId?: string;
+  /** The ways to start, first one chosen; a single way shows no switcher. */
+  modes?: Mode[];
 }) {
-  const [mode, setMode] = useState<Mode>("blank");
+  const { id: elementId } = useContext(WorkspaceDomContext);
+
+  const {
+    getHarnessesQuery,
+    getProjectPathStatusQuery,
+    githubAccountQuery,
+    getProjectDefaultsQuery,
+    githubProjectRepoPreviewQuery,
+    githubRepoLookupQuery,
+    repoAccessQuery,
+    searchPapersQuery,
+    resolvePaperQuery,
+  } = useWorkspace().queries;
+  const workspace = useWorkspace();
+  const { pickProjectFolder, prewarmStarterPrompts } = workspace.api;
+  const { queryClient } = workspace;
+
+  const { data: harnesses = [] } = useQuery(getHarnessesQuery());
+  const starterSelection = preferredAgent ?? defaultSelection(harnesses);
+  const starterHarness = starterSelection?.harness;
+  const starterModel = starterSelection?.model ?? null;
+  const starterProfile = starterSelection?.profile ?? null;
+  const starterAgent = starterHarness ? { harness: starterHarness, model: starterModel, profile: starterProfile } : undefined;
+  const [mode, setMode] = useState<Mode>(initialPaperId ? "paper" : modes[0]);
   const [name, setName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [path, setPath] = useState("");
@@ -93,11 +120,13 @@ export function NewProjectForm({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [githubSyncEnabled, setGithubSyncEnabled] = useState(false);
   const [paperQuery, setPaperQuery] = useState("");
+  // A paper an openresearch:// link filled in isn't the user's pick until they create it.
+  const [paperFromLink, setPaperFromLink] = useState(Boolean(initialPaperId));
   const [paper, setPaper] = useState<ResolvedPaper | null>(null);
   const [choosingPaper, setChoosingPaper] = useState(false);
   const [repoInput, setRepoInput] = useState("");
-  const syncBeforeGithubMode = useRef<boolean | null>(null);
   const seq = useRef(0);
+  const syncBeforeGithubMode = useRef<boolean | null>(null);
   const folderPickSeq = useRef(0);
   const drafts = useRef<Record<Mode, ProjectDraft>>({
     blank: { name: "", nameTouched: false, path: "", pathTouched: false },
@@ -135,8 +164,8 @@ export function NewProjectForm({
     githubSource
       ? { owner: githubSource.owner, repo: githubSource.repo }
       : mode === "folder" && pathStatus?.githubOwner && pathStatus.githubRepo
-        ? { owner: pathStatus.githubOwner, repo: pathStatus.githubRepo }
-        : null
+      ? { owner: pathStatus.githubOwner, repo: pathStatus.githubRepo }
+      : null
   );
 
   const accountQuery = useQuery(githubAccountQuery());
@@ -178,7 +207,6 @@ export function NewProjectForm({
     const error = paperId ? resolveQuery.error : searchQuery.error;
     if (canSearch && error) setError(error.message);
   }, [canSearch, paperId, resolveQuery.error, searchQuery.error]);
-  const createMutation = useMutation({ mutationFn: createProject });
 
   async function choosePaper(paperId: string) {
     const request = ++seq.current;
@@ -196,7 +224,14 @@ export function NewProjectForm({
     }
   }
 
+  // Resolve a linked id directly: the search box only recognizes arXiv ids, not alphaXiv-exclusive ones.
+  // Mount only; the dialog is keyed by the linked id.
+  useEffect(() => {
+    if (initialPaperId) void choosePaper(initialPaperId);
+  }, []);
+
   function changePaper() {
+    setPaperFromLink(false);
     seq.current += 1;
     folderPickSeq.current += 1;
     setPaper(null);
@@ -216,12 +251,6 @@ export function NewProjectForm({
 
   function chooseMode(next: Mode) {
     if (next === mode) return;
-    seq.current += 1;
-    folderPickSeq.current += 1;
-    drafts.current[mode] = { name, nameTouched, path, pathTouched };
-    const nextDraft = drafts.current[next];
-    setMode(next);
-    setError(null);
     if (next === "github") {
       syncBeforeGithubMode.current = githubSyncEnabled;
       setGithubSyncEnabled(true);
@@ -230,6 +259,12 @@ export function NewProjectForm({
       setGithubSyncEnabled(syncBeforeGithubMode.current);
       syncBeforeGithubMode.current = null;
     }
+    seq.current += 1;
+    folderPickSeq.current += 1;
+    drafts.current[mode] = { name, nameTouched, path, pathTouched };
+    const nextDraft = drafts.current[next];
+    setMode(next);
+    setError(null);
     setChoosingPaper(false);
     setPickingFolder(false);
     setName(nextDraft.name);
@@ -276,7 +311,7 @@ export function NewProjectForm({
       if (githubSyncEnabled && existingGithubRepo) {
         await queryClient.fetchQuery({ ...repoAccessQuery(existingGithubRepo.owner, existingGithubRepo.repo), staleTime: 0 }).catch(() => null);
       }
-      const result = await createMutation.mutateAsync({
+      const result = await mutCreateProject.runAsHeadlessPromise(workspace, {
         name: name.trim(),
         path: projectPath.trim(),
         creationMode: mode,
@@ -285,11 +320,12 @@ export function NewProjectForm({
         initializeGit: true,
         githubSyncEnabled,
         locale: getLocale(),
+        starterAgent,
         ...(mode === "paper" && paper
           ? { paperId: paper.paperId, cloneUrl: paper.repoUrl ?? undefined }
           : {}),
         ...(mode === "github" && githubSource ? { cloneUrl: githubSource.cloneUrl } : {}),
-      });
+      }, {});
       onCreated(result.project, result.githubPublicationError);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -301,7 +337,7 @@ export function NewProjectForm({
   // Debounced pre-warm; only cases whose brief will match the created project.
   // A blank project gets pre-written prompts, so there is nothing to warm.
   const prewarmName = name.trim();
-  const prewarmPaperId = mode === "paper" && paper && !paper.repoUrl ? paper.paperId : null;
+  const prewarmPaperId = mode === "paper" && paper && !paper.repoUrl && !paperFromLink ? paper.paperId : null;
   const prewarmPath =
     mode === "folder" && pathStatus?.gitState === "ready" ? (pathStatus.resolvedPath ?? null) : null;
   const prewarmReady = prewarmName !== "" && (prewarmPaperId !== null || prewarmPath !== null);
@@ -313,10 +349,11 @@ export function NewProjectForm({
         paperId: prewarmPaperId ?? undefined,
         path: prewarmPath ?? undefined,
         locale: getLocale(),
+        starterAgent,
       }).catch(() => {});
     }, 1200);
     return () => window.clearTimeout(timer);
-  }, [prewarmReady, prewarmName, prewarmPaperId, prewarmPath]);
+  }, [prewarmReady, prewarmName, prewarmPaperId, prewarmPath, starterHarness, starterModel, starterProfile]);
 
   const gitMissing = pathStatus?.gitVersion === null;
   const missingLocalFolder =
@@ -329,7 +366,8 @@ export function NewProjectForm({
     Boolean(projectPath.trim()) && pathStatus?.exists === true && pathStatus.directory === false;
   const nonemptyPaperCloneFolder =
     mode === "paper" && Boolean(paper?.repoUrl) && pathStatus?.empty === false;
-  const nonemptyGithubCloneFolder = mode === "github" && pathStatus?.empty === false;
+  const nonemptyGithubCloneFolder =
+    mode === "github" && Boolean(githubSource) && pathStatus?.empty === false;
   // A blank paper project is seeded and committed at the folder it initializes,
   // so it needs an empty folder of its own — a folder inside another repository
   // is fine, since it gets a repository of its own.
@@ -343,15 +381,6 @@ export function NewProjectForm({
     invalidProjectDestination ||
     nonemptyPaperCloneFolder ||
     unusableBlankPaperFolder;
-  const githubDestinationHasError =
-    (pathTouched && !projectPath.trim()) || invalidProjectDestination || nonemptyGithubCloneFolder;
-  const githubDestinationError = pathTouched && !projectPath.trim()
-    ? m.new_project_location_required()
-    : invalidProjectDestination
-      ? m.new_project_destination_is_file()
-      : nonemptyGithubCloneFolder
-        ? m.new_project_clone_needs_empty_folder()
-        : null;
   const blankDestinationHasError =
     (pathTouched && !projectPath.trim()) || invalidProjectDestination || existingBlankFolder;
   const blankDestinationError = pathTouched && !projectPath.trim()
@@ -395,7 +424,6 @@ export function NewProjectForm({
     writableGithubRepo ?? `github.com/${githubLogin ?? "you"}/${githubRepoName}`;
   const githubDecisionPending =
     githubLogin === undefined || githubRepoPreviewPending || githubAccessPending;
-  const showDetails = mode === "paper" ? Boolean(paper) : mode === "github" ? Boolean(githubSource) : true;
   const hasNoPaperResults =
     mode === "paper" &&
     !paper &&
@@ -406,33 +434,20 @@ export function NewProjectForm({
     !error;
 
   return (
-    <form className="form [&_.form-seg]:self-start [&_.form-seg]:mb-0.5 [&_.form-seg_button]:py-[5px] [&_.form-seg_button]:px-3 [&_.repo-hint]:font-normal [&_.repo-hint]:text-sm [&_.repo-hint]:text-muted [&_.repo-hint.ok]:text-accent-teal [&_.folder-picker-control]:flex [&_.folder-picker-control]:items-center [&_.folder-picker-control]:gap-[9px] [&_.folder-picker-control]:w-full [&_.folder-picker-control]:min-w-0 [&_.folder-picker-control]:py-2 [&_.folder-picker-control]:px-2.5 [&_.folder-picker-control]:overflow-hidden [&_.folder-picker-control]:bg-background [&_.folder-picker-control]:border [&_.folder-picker-control]:border-border [&_.folder-picker-control]:rounded-md [&_.folder-picker-control]:cursor-pointer [&_.folder-picker-control]:text-start [&_.folder-picker-control]:transition-[border-color,box-shadow] [&_.folder-picker-control]:duration-120 [&_.folder-picker-control]:ease-standard [&_.folder-picker-control:hover:not(:disabled)]:border-muted [&_.folder-picker-control:hover:not(:disabled)]:shadow-control-subtle [&_.folder-picker-control:focus-visible]:outline-2 [&_.folder-picker-control:focus-visible]:outline-solid [&_.folder-picker-control:focus-visible]:outline-text [&_.folder-picker-control:focus-visible]:outline-offset-2 [&_.folder-picker-control_span]:flex-1 [&_.folder-picker-control_span]:min-w-0 [&_.folder-picker-control_span]:overflow-hidden [&_.folder-picker-control_span]:text-ellipsis [&_.folder-picker-control_span]:whitespace-nowrap [&_.folder-picker-control_.placeholder]:text-muted [&_.folder-picker-icon]:flex-none [&_.folder-picker-icon]:text-current [&_.folder-picker-chevron]:flex-none [&_.folder-picker-chevron]:text-muted [&_.folder-picker-control:hover:not(:disabled)_.folder-picker-chevron]:text-subtext [&_.folder-picker-hint]:text-subtext [&_.folder-picker-hint]:text-sm [&_.folder-picker-hint]:font-normal [&_.folder-picker-hint]:leading-[1.4] [&_.project-location-field]:flex [&_.project-location-field]:flex-col [&_.project-location-field]:gap-2 [&_.project-location-label]:text-text [&_.project-location-label]:text-base [&_.project-location-label]:font-medium [&_.project-field-label]:text-text [&_.project-field-label]:text-base [&_.project-field-label]:font-medium [&_.folder-picker-control:disabled]:cursor-default [&_.folder-picker-control:disabled]:opacity-65 [&_.paper-destination]:flex [&_.paper-destination]:items-center [&_.paper-destination]:gap-2.5 [&_.paper-destination]:pt-2 [&_.paper-destination]:pe-2 [&_.paper-destination]:pb-2 [&_.paper-destination]:ps-3 [&_.paper-destination]:border [&_.paper-destination]:border-border [&_.paper-destination]:rounded-md [&_.paper-destination]:bg-background [&_.paper-destination_code]:flex-1 [&_.paper-destination_code]:min-w-0 [&_.paper-destination_code]:overflow-hidden [&_.paper-destination_code]:text-text [&_.paper-destination_code]:text-sm [&_.paper-destination_code]:font-normal [&_.paper-destination_code]:text-ellipsis [&_.paper-destination_code]:whitespace-nowrap [&_.paper-destination_.btn]:flex-none [&_.project-path-notice]:py-[9px] [&_.project-path-notice]:px-[11px] [&_.project-path-notice]:border [&_.project-path-notice]:border-border-variant [&_.project-path-notice]:rounded-sm [&_.project-path-notice]:bg-surface [&_.project-path-notice]:text-subtext [&_.project-path-notice]:text-sm [&_.project-path-notice]:leading-[1.4] [&_.project-path-notice.error]:border-danger-notice-border [&_.paper-results]:flex [&_.paper-results]:flex-col [&_.paper-results]:border [&_.paper-results]:border-border [&_.paper-results]:rounded-md [&_.paper-results]:max-h-60 [&_.paper-results]:overflow-y-auto [&_.paper-results_button]:flex [&_.paper-results_button]:flex-col [&_.paper-results_button]:items-start [&_.paper-results_button]:gap-0.5 [&_.paper-results_button]:py-2 [&_.paper-results_button]:px-2.5 [&_.paper-results_button]:bg-none [&_.paper-results_button]:bg-transparent [&_.paper-results_button]:border-0 [&_.paper-results_button]:border-b [&_.paper-results_button]:border-b-border-variant [&_.paper-results_button]:text-start [&_.paper-results_button]:[font:inherit] [&_.paper-results_button]:text-text [&_.paper-results_button]:cursor-pointer [&_.paper-results_button:last-child]:border-b-0 [&_.paper-results_button:hover]:bg-surface [&_.paper-results_.title]:text-sm [&_.paper-results_.title]:font-medium [&_.paper-results_.id]:text-xs [&_.paper-results_.id]:text-muted [&_.paper-pick_.id]:text-xs [&_.paper-pick_.id]:text-muted [&_.paper-pick]:flex [&_.paper-pick]:items-center [&_.paper-pick]:justify-between [&_.paper-pick]:gap-2.5 [&_.paper-pick]:py-2.5 [&_.paper-pick]:px-3 [&_.paper-pick]:border [&_.paper-pick]:border-border [&_.paper-pick]:rounded-md [&_.paper-pick]:bg-surface [&_.paper-pick_.meta]:min-w-0 [&_.paper-pick_.title]:text-sm [&_.paper-pick_.title]:font-medium flex flex-col [&_label]:flex [&_label]:flex-col [&_label]:gap-1 [&_label]:text-sm [&_label]:text-text [&_label]:font-medium [&_.row2]:grid [&_.row2]:grid-cols-2 [&_.row2]:gap-2.5 [&_.actions]:flex [&_.actions]:justify-end [&_.actions]:gap-2.5 [&_.actions]:mt-1.5 [&_.new-project-actions]:justify-start [&_.new-project-actions]:mt-2.5 [&_.error]:text-accent-red [&_.error]:text-sm [&_.error]:whitespace-pre-wrap new-project-form gap-4.5 [&_>_label]:gap-2" onSubmit={submit}>
-      <div className="seg inline-flex items-center gap-0.5 p-[3px] rounded-md bg-hover-subtle [&_button]:py-[3px] [&_button]:px-3 [&_button]:text-sm [&_button]:font-medium [&_button]:text-text [&_button]:rounded-sm [&_button:not(:disabled):hover]:text-text [&_button.active]:bg-background [&_button.active]:shadow-segment [&_button:disabled]:text-muted [&_button:disabled]:cursor-default form-seg">
-        {MODES.map((option, index) => (
-          <Fragment key={option}>
-            {index > 0 && (
-              <span
-                aria-hidden
-                className={`h-6 w-px bg-border${mode === option || mode === MODES[index - 1] ? " invisible" : ""}`}
-              />
-            )}
-            <button
-              type="button"
-              className={mode === option ? "active" : ""}
-              aria-pressed={mode === option}
-              onClick={() => chooseMode(option)}
-            >
-              {option === "blank"
-                ? m.new_project_form_blank_project()
-                : option === "folder"
-                  ? m.new_project_form_existing_folder()
-                  : option === "paper"
-                    ? m.new_project_form_from_a_paper()
-                    : m.new_project_form_from_github()}
-            </button>
-          </Fragment>
-        ))}
-      </div>
+    <form className="form [&_.form-seg]:self-start [&_.form-seg]:mb-0.5 [&_.repo-hint]:font-normal [&_.repo-hint]:text-sm [&_.repo-hint]:text-muted [&_.repo-hint.ok]:text-accent-teal [&_.folder-picker-control]:flex [&_.folder-picker-control]:items-center [&_.folder-picker-control]:gap-2 [&_.folder-picker-control]:w-full [&_.folder-picker-control]:min-w-0 [&_.folder-picker-control]:py-2 [&_.folder-picker-control]:px-2.5 [&_.folder-picker-control]:overflow-hidden [&_.folder-picker-control]:bg-background [&_.folder-picker-control]:border [&_.folder-picker-control]:border-border [&_.folder-picker-control]:rounded-md [&_.folder-picker-control]:cursor-pointer [&_.folder-picker-control]:text-start [&_.folder-picker-control]:transition-[border-color,box-shadow] [&_.folder-picker-control]:duration-120 [&_.folder-picker-control]:ease-standard [&_.folder-picker-control:hover:not(:disabled)]:border-muted [&_.folder-picker-control:hover:not(:disabled)]:shadow-control-subtle [&_.folder-picker-control:focus-visible]:outline-2 [&_.folder-picker-control:focus-visible]:outline-solid [&_.folder-picker-control:focus-visible]:outline-focus [&_.folder-picker-control:focus-visible]:outline-offset-2 [&_.folder-picker-control_span]:flex-1 [&_.folder-picker-control_span]:min-w-0 [&_.folder-picker-control_span]:overflow-hidden [&_.folder-picker-control_span]:text-ellipsis [&_.folder-picker-control_span]:whitespace-nowrap [&_.folder-picker-control_.placeholder]:text-muted [&_.folder-picker-icon]:flex-none [&_.folder-picker-icon]:text-current [&_.folder-picker-chevron]:flex-none [&_.folder-picker-chevron]:text-muted [&_.folder-picker-control:hover:not(:disabled)_.folder-picker-chevron]:text-subtext [&_.folder-picker-hint]:text-subtext [&_.folder-picker-hint]:text-sm [&_.folder-picker-hint]:font-normal [&_.folder-picker-hint]:leading-snug [&_.project-location-field]:flex [&_.project-location-field]:flex-col [&_.project-location-field]:gap-2 [&_.project-location-label]:text-text [&_.project-location-label]:text-base [&_.project-location-label]:font-medium [&_.project-field-label]:text-text [&_.project-field-label]:text-base [&_.project-field-label]:font-medium [&_.folder-picker-control:disabled]:cursor-default [&_.folder-picker-control:disabled]:opacity-65 [&_.paper-destination]:flex [&_.paper-destination]:items-center [&_.paper-destination]:gap-2.5 [&_.paper-destination]:pt-2 [&_.paper-destination]:pe-2 [&_.paper-destination]:pb-2 [&_.paper-destination]:ps-3 [&_.paper-destination]:border [&_.paper-destination]:border-border [&_.paper-destination]:rounded-md [&_.paper-destination]:bg-background [&_.paper-destination_code]:flex-1 [&_.paper-destination_code]:min-w-0 [&_.paper-destination_code]:overflow-hidden [&_.paper-destination_code]:text-text [&_.paper-destination_code]:text-sm [&_.paper-destination_code]:font-normal [&_.paper-destination_code]:text-ellipsis [&_.paper-destination_code]:whitespace-nowrap [&_.paper-destination_.btn]:flex-none [&_.project-path-notice]:py-2 [&_.project-path-notice]:px-3 [&_.project-path-notice]:border [&_.project-path-notice]:border-border-variant [&_.project-path-notice]:rounded-sm [&_.project-path-notice]:bg-surface [&_.project-path-notice]:text-subtext [&_.project-path-notice]:text-sm [&_.project-path-notice]:leading-snug [&_.project-path-notice.error]:border-danger-notice-border [&_.paper-results]:flex [&_.paper-results]:flex-col [&_.paper-results]:border [&_.paper-results]:border-border [&_.paper-results]:rounded-md [&_.paper-results]:max-h-60 [&_.paper-results]:overflow-y-auto [&_.paper-results_button]:flex [&_.paper-results_button]:flex-col [&_.paper-results_button]:items-start [&_.paper-results_button]:gap-0.5 [&_.paper-results_button]:py-2 [&_.paper-results_button]:px-2.5 [&_.paper-results_button]:bg-none [&_.paper-results_button]:bg-transparent [&_.paper-results_button]:border-0 [&_.paper-results_button]:border-b [&_.paper-results_button]:border-b-border-variant [&_.paper-results_button]:text-start [&_.paper-results_button]:[font:inherit] [&_.paper-results_button]:text-text [&_.paper-results_button]:cursor-pointer [&_.paper-results_button:last-child]:border-b-0 [&_.paper-results_button:hover]:bg-surface [&_.paper-results_.title]:text-sm [&_.paper-results_.title]:font-medium [&_.paper-results_.id]:text-xs [&_.paper-results_.id]:text-muted [&_.paper-pick_.id]:text-xs [&_.paper-pick_.id]:text-muted [&_.paper-pick]:flex [&_.paper-pick]:items-center [&_.paper-pick]:justify-between [&_.paper-pick]:gap-2.5 [&_.paper-pick]:py-2.5 [&_.paper-pick]:px-3 [&_.paper-pick]:border [&_.paper-pick]:border-border [&_.paper-pick]:rounded-md [&_.paper-pick]:bg-surface [&_.paper-pick_.meta]:min-w-0 [&_.paper-pick_.title]:text-sm [&_.paper-pick_.title]:font-medium flex flex-col [&_label]:flex [&_label]:flex-col [&_label]:gap-1 [&_label]:text-sm [&_label]:text-text [&_label]:font-medium [&_.row2]:grid [&_.row2]:grid-cols-2 [&_.row2]:gap-2.5 [&_.actions]:flex [&_.actions]:justify-end [&_.actions]:gap-2.5 [&_.actions]:mt-1.5 [&_.new-project-actions]:justify-start [&_.new-project-actions]:mt-2.5 [&_.error]:text-accent-red [&_.error]:text-sm [&_.error]:whitespace-pre-wrap new-project-form gap-4.5 [&_>_label]:gap-2" onSubmit={submit}>
+      {modes.length > 1 && <div className={`${SEGMENTED_CLASS_NAME} form-seg`}>
+        {modes.map((option, index) => <Fragment key={option}>
+          {index > 0 && <span aria-hidden className={`h-6 w-px bg-border${mode === option || mode === modes[index - 1] ? " invisible" : ""}`} />}
+          <button
+            type="button"
+            className={mode === option ? "active" : ""}
+            aria-pressed={mode === option}
+            onClick={() => chooseMode(option)}
+          >
+            {MODE_LABELS[option]()}
+          </button>
+        </Fragment>)}
+      </div>}
 
       {mode === "paper" && !paper && (
         <label className="!font-normal">
@@ -519,8 +534,8 @@ export function NewProjectForm({
             </Button>
           </div>
           {!paper.repoUrl && (
-            <div className="flex w-full flex-col items-start gap-1 rounded-md border border-border-variant bg-background px-[9px] py-1 text-sm font-normal text-subtext">
-              <span className="flex items-center gap-[5px] text-sm">
+            <div className="flex w-full flex-col items-start gap-1 rounded-md border border-border-variant bg-background px-2 py-1 text-sm font-normal text-subtext">
+              <span className="flex items-center gap-1 text-sm">
                 <CircleAlert size={16} /> {m.new_project_form_no_public_repository_found_on_alpha_xiv()}
               </span>
               <span className="text-sm font-normal text-accent-amber">{m.new_project_form_open_research_will_start_a_blank_project_with()}</span>
@@ -529,7 +544,7 @@ export function NewProjectForm({
         </div>
       )}
 
-      {showDetails && (
+      {(mode !== "paper" || paper) && (
         <>
           {mode === "blank" && (
             <label className="!font-normal">
@@ -546,31 +561,7 @@ export function NewProjectForm({
               />
             </label>
           )}
-          {mode === "github" ? (
-            <label className="project-location-field">
-              <span className="project-location-label !font-medium">{m.new_project_clone_destination()}</span>
-              <input
-                className="text-sm font-normal"
-                value={projectPath}
-                onChange={(event) => {
-                  setPathTouched(true);
-                  setPath(event.target.value);
-                }}
-                aria-describedby={githubDestinationHasError ? "github-destination-description" : undefined}
-                placeholder={`${projectLocation}/repository`}
-                spellCheck={false}
-                dir="ltr"
-              />
-              {checkingPath && (
-                <span className="sr-only" role="status" aria-live="polite">{m.new_project_form_checking_project_location()}</span>
-              )}
-              {githubDestinationHasError && (
-                <span id="github-destination-description" className="folder-picker-hint error !text-accent-red" role="alert">
-                  {githubDestinationError}
-                </span>
-              )}
-            </label>
-          ) : mode === "paper" ? (
+          {mode === "paper" ? (
             <label className="project-location-field">
               <span className="project-location-label !font-medium">
                 {paper?.repoUrl ? m.new_project_clone_destination() : m.new_project_form_project_location()}
@@ -582,15 +573,15 @@ export function NewProjectForm({
                   setPathTouched(true);
                   setPath(event.target.value);
                 }}
-                aria-describedby={paperDestinationHasError ? "paper-destination-description" : undefined}
-                placeholder={`${projectLocation}/paper-title`}
+                aria-describedby={paperDestinationHasError ? elementId("paper-destination-description") : undefined}
+                placeholder="~/OpenResearch/paper-title"
                 spellCheck={false}
               />
               {checkingPath && (
                 <span className="sr-only" role="status" aria-live="polite">{m.new_project_form_checking_project_location()}</span>
               )}
               {paperDestinationHasError && (
-                <span id="paper-destination-description" className="folder-picker-hint error !text-accent-red" role="alert">
+                <span id={elementId("paper-destination-description")} className="folder-picker-hint error !text-accent-red" role="alert">
                   {paperDestinationError}
                 </span>
               )}
@@ -609,7 +600,7 @@ export function NewProjectForm({
               <span className={path ? "text-sm" : "placeholder"}>
                 {pickingFolder ? m.new_project_choosing() : path || m.new_project_choose_existing_folder()}
               </span>
-              <ChevronRight className="folder-picker-chevron" size={15} />
+              <ChevronRight className="folder-picker-chevron" size={16} />
             </button>
           ) : mode === "folder" ? (
             <label className="project-location-field">
@@ -637,15 +628,15 @@ export function NewProjectForm({
                   setPathTouched(true);
                   setPath(event.target.value);
                 }}
-                placeholder={`${projectLocation}/my-research`}
-                aria-describedby={blankDestinationHasError ? "blank-destination-description" : undefined}
+                placeholder="~/OpenResearch/my-research"
+                aria-describedby={blankDestinationHasError ? elementId("blank-destination-description") : undefined}
                 spellCheck={false}
               />
               {checkingPath && (
                 <span className="sr-only" role="status" aria-live="polite">{m.new_project_form_checking_project_location()}</span>
               )}
               {blankDestinationHasError && (
-                <span id="blank-destination-description" className="folder-picker-hint error !text-accent-red" role="alert">
+                <span id={elementId("blank-destination-description")} className="folder-picker-hint error !text-accent-red" role="alert">
                   {blankDestinationError}
                 </span>
               )}
@@ -687,13 +678,13 @@ export function NewProjectForm({
       )}
 
       {error && <div className="error" role="alert">{error}</div>}
-      {showDetails && projectPath && (mode !== "blank" || name.trim()) && (
+      {(mode !== "paper" || paper) && projectPath && (mode !== "blank" || name.trim()) && (
         <div className="flex w-full flex-col items-start gap-2">
           <button
             type="button"
             className={`inline-flex items-center gap-1 text-sm font-medium${githubSyncEnabled && githubLogin === null ? " text-accent-red" : " text-text"}`}
             aria-expanded={advancedOpen}
-            aria-controls="new-project-advanced-settings"
+            aria-controls={elementId("new-project-advanced-settings")}
             onClick={() => setAdvancedOpen((open) => !open)}
           >
             {githubSyncEnabled
@@ -704,8 +695,8 @@ export function NewProjectForm({
             <ChevronDown className={advancedOpen ? "rotate-180" : ""} size={16} />
           </button>
           {advancedOpen && (
-            <label id="new-project-advanced-settings" className="flex w-full flex-col items-stretch gap-[7px] font-normal">
-              <span className="flex flex-row items-center gap-[9px]">
+            <label id={elementId("new-project-advanced-settings")} className="flex w-full flex-col items-stretch gap-2 font-normal">
+              <span className="flex flex-row items-center gap-2">
                 <input
                   className="m-0"
                   type="checkbox"
@@ -713,11 +704,11 @@ export function NewProjectForm({
                   onChange={(event) => setGithubSyncEnabled(event.target.checked)}
                   disabled={pending}
                 />
-                <strong className="text-base font-medium leading-[1.3] text-text">
+                <strong className="text-base font-medium leading-snug text-text">
                   {m.new_project_form_sync_experiments_to_git_hub()}
                 </strong>
               </span>
-              <span className="flex flex-col gap-[3px] font-sans text-sm font-normal leading-[1.4] text-subtext">
+              <span className="flex flex-col gap-1 font-sans text-sm font-normal leading-snug text-subtext">
                 <span>
                   {githubDecisionPending
                     ? m.new_project_github_checking({ repository: ltr(githubRepository) })
@@ -736,7 +727,7 @@ export function NewProjectForm({
         {onCancel && <Button type="button" onClick={onCancel}>{m.new_project_form_cancel()}</Button>}
         <Button variant="primary" className="ms-auto" disabled={!canCreate}>
           {pending
-            ? mode === "github" || (mode === "paper" && paper?.repoUrl)
+            ? (mode === "paper" && paper?.repoUrl) || mode === "github"
               ? m.new_project_cloning()
               : m.new_project_creating()
             : mode === "paper"

@@ -33,9 +33,20 @@ use serde_json::{json, Value};
 /// subcommand can turn them into a write). Kept in lockstep with `main.rs`'s `Command`
 /// enum; `readonly_verbs_are_real_commands` guards against a rename.
 const WHOLE_VERB_READS: &[&str] = &[
-    "projects", "orgs", "runs", "logs", "compute", "discover", "paper", "skill", "version",
-    // Posts a silent report to the OpenResearch API; gating it would show an approval card.
+    "projects",
+    "orgs",
+    "runs",
+    "logs",
+    "tensorboard",
+    "metrics",
+    "discover",
+    "paper",
+    "skill",
+    "version",
+    // Posts a background report to the OpenResearch API; gating it would show an approval card.
     "feedback",
+    // Writes only the status report orx keeps for the user, never the project.
+    "milestone",
 ];
 
 /// Shell no-ops allowed as glue between read-only segments in a batch —
@@ -94,7 +105,7 @@ const GIT_WHOLE_VERB_READS: &[&str] = &[
 /// the call otherwise ("User has approved exiting plan mode", nobody asked —
 /// verified on claude 2.1.197), letting the model exit plan mode and edit
 /// files without the user's say. `ask` routes it to the permission prompt tool
-/// (the `orx mcp-gate` bridge), which surfaces the plan card and blocks until
+/// (the `orx mcp` bridge), which surfaces the plan card and blocks until
 /// the user answers; without a bridge configured, `ask` in headless denies —
 /// still strictly better than self-approval.
 pub fn decide(payload: &Value) -> Option<Value> {
@@ -247,11 +258,23 @@ fn is_readonly_producer(stage: &str) -> bool {
 
 /// True iff the stage runs one of the [`PURE_CONSUMERS`]. Args are arbitrary:
 /// redirection/substitution/background were already rejected per-token, and
-/// none of these programs writes without a redirect.
+/// none of these programs writes without a redirect, bar the two that take an
+/// output file as an argument.
 fn is_pure_consumer(tokens: &[&str]) -> bool {
-    match tokens.first() {
-        Some(program) => PURE_CONSUMERS.contains(program),
-        None => false,
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    match *program {
+        // `-o`/`--output` writes a file and `--compress-program` runs one. Any
+        // short cluster holding `o` and any `--o…`/`--co…` abbreviation gates.
+        "sort" => !args.iter().any(|arg| {
+            arg.starts_with("--o")
+                || arg.starts_with("--co")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('o'))
+        }),
+        // A second operand is the file it writes.
+        "uniq" => args.iter().filter(|arg| !arg.starts_with('-')).count() <= 1,
+        program => PURE_CONSUMERS.contains(&program),
     }
 }
 
@@ -274,11 +297,67 @@ fn is_readonly_orx(tokens: &[&str], stage: &str) -> bool {
     }
 
     match verb {
+        "compute" => {
+            use crate::commands::compute::{ComputeCommand, InstructionsCommand, SshConfigCommand};
+            use clap::Parser;
+            let parsed = crate::Cli::try_parse_from(tokens).map(|cli| cli.command);
+            (stage
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '\t' | '-' | '_'))
+                && matches!(
+                    &parsed,
+                    Err(error) if matches!(error.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion)
+                ))
+                || matches!(
+                    parsed,
+                    Ok(Some(crate::Command::Compute(crate::ComputeArgs {
+                        command: None
+                            | Some(
+                                ComputeCommand::Catalog(_)
+                                    | ComputeCommand::Status
+                                    | ComputeCommand::Show { .. }
+                                    | ComputeCommand::Instructions {
+                                        command: InstructionsCommand::Show
+                                    }
+                                    | ComputeCommand::SshConfig {
+                                        command: SshConfigCommand::Show
+                                    }
+                            ),
+                        ..
+                    })))
+                )
+        }
+        "agents" => matches!(
+            <crate::Cli as clap::Parser>::try_parse_from(tokens).map(|cli| cli.command),
+            Ok(Some(crate::Command::Agents(crate::AgentsArgs {
+                command: None,
+                ..
+            })))
+        ),
         // Verbs with a write subcommand: allow only the read-only subcommand(s).
         "project" => matches!(subcommand(&mut rest), Some("view")),
+        "instructions" => matches!(subcommand(&mut rest), None | Some("show")),
+        "alphaxiv" => match subcommand(&mut rest) {
+            Some("library" | "tools") => true,
+            Some("call") => rest.next().is_some_and(|tool| {
+                use crate::commands::alphaxiv_mcp::{LIBRARY_READ_TOOLS, RESEARCH_TOOLS};
+                RESEARCH_TOOLS.contains(&tool) || LIBRARY_READ_TOOLS.contains(&tool)
+            }),
+            _ => false,
+        },
         "exp" => match subcommand(&mut rest) {
+            Some("run") => {
+                use clap::Parser;
+                matches!(crate::Cli::try_parse_from(tokens), Ok(crate::Cli {
+                    command: Some(crate::Command::Exp(crate::ExpArgs {
+                        command: crate::ExpCommand::Run(args),
+                    })), ..
+                }) if args.estimate)
+            }
             // Pure reads.
             Some("status" | "wait") => true,
+            // A view is read and checked against a run freely; saving one changes the node.
+            Some("view") => matches!(subcommand(&mut rest), Some("get" | "show" | "check")),
             // `desc` views the node's notes, but writes them with
             // `--set`/`--stdin`. Allow only the read form.
             Some("desc") => !stage.contains("--set") && !stage.contains("--stdin"),
@@ -426,6 +505,50 @@ mod tests {
     }
 
     #[test]
+    fn showing_instructions_is_a_read_but_proposing_is_gated() {
+        assert!(allowed("orx instructions"));
+        assert!(allowed("orx instructions show"));
+        assert!(!allowed("orx instructions propose draft.md"));
+    }
+
+    #[test]
+    fn estimates_are_reads_but_launches_and_embedded_flags_are_gated() {
+        assert!(allowed("orx exp run child --estimate"));
+        assert!(!allowed("orx exp run child"));
+        assert!(!allowed("orx exp run child --host=--estimate"));
+        assert!(!allowed("orx exp run child --estimate && touch marker"));
+    }
+
+    #[test]
+    fn compute_reads_are_allowed_but_setup_and_instruction_writes_are_gated() {
+        for command in [
+            "orx compute",
+            "orx compute --gpu H100",
+            "orx compute status --json",
+            "orx compute show ssh",
+            "orx compute instructions show --json",
+            "orx compute configure ssh --help",
+            "orx compute ssh-config show",
+        ] {
+            assert!(allowed(command), "{command}");
+        }
+        for command in [
+            "orx compute default clear",
+            "orx compute configure ssh --default-host lab",
+            "orx compute connect ssh --host lab",
+            "orx compute instructions path",
+            r"orx compute instructions set --file my\ --help --expected-revision x",
+            "orx compute default set slurm --flavor=${NOPE:+x --help y}",
+            "orx compute configure slurm --partition gpu\r--help",
+            "orx compute configure slurm --partition gpu\u{00a0}--help",
+            "orx compute instructions set --file x --expected-revision y",
+            "orx compute ssh-config set --file x --previous-file y",
+        ] {
+            assert!(!allowed(command), "{command}");
+        }
+    }
+
+    #[test]
     fn whole_verb_reads_are_allowed() {
         for c in [
             "orx runs",
@@ -438,6 +561,7 @@ mod tests {
             "orx skill",
             "orx projects --json",
             "orx feedback --kind bug --summary 'x' --details 'y, then z'",
+            "orx milestone 'Width 512 beat the baseline, trying depth next'",
             "/usr/local/bin/orx runs",
             "orx", // bare usage
         ] {
@@ -452,6 +576,11 @@ mod tests {
         // The playbook's core orientation reads (view form).
         assert!(allowed("orx exp desc e-1"));
         assert!(allowed("orx exp wait e-1"));
+        assert!(allowed("orx exp view get e-1 --json"));
+        assert!(allowed("orx exp view check r-1 --file view.xml"));
+        assert!(allowed("orx exp view show r-1"));
+        assert!(!allowed("orx exp view set e-1 --file view.xml"));
+        assert!(!allowed("orx exp view e-1"));
     }
 
     #[test]
@@ -483,6 +612,30 @@ mod tests {
         ] {
             assert!(!allowed(c), "should gate: {c}");
         }
+    }
+
+    #[test]
+    fn alphaxiv_reads_freely_and_gates_library_writes() {
+        assert!(allowed("orx alphaxiv library --json"));
+        assert!(allowed("orx alphaxiv tools discover_papers"));
+        assert!(allowed(
+            "orx alphaxiv call answer_pdf_queries '{\"paper\": \"1706.03762\", \"queries\": [\"warmup\"]}'"
+        ));
+        assert!(!allowed("orx alphaxiv call save_papers_to_folder '{}'"));
+        assert!(!allowed("orx alphaxiv call create_folder '{}'"));
+        assert!(!allowed("orx alphaxiv call"));
+    }
+
+    #[test]
+    fn agents_lists_freely_and_gates_its_changes() {
+        assert!(allowed("orx agents"));
+        assert!(allowed("orx agents --json | head -20"));
+        assert!(!allowed(
+            "orx agents label opencode:tinker --logo thinkingmachines"
+        ));
+        assert!(!allowed(
+            "orx agents add-endpoint --name Box --url http://127.0.0.1:1/v1 --model m"
+        ));
     }
 
     #[test]
@@ -552,6 +705,7 @@ mod tests {
         // Consumers stand alone and pipe among themselves.
         assert!(allowed("wc -l README.md"));
         assert!(allowed("cat notes.md | grep TODO | sort | uniq"));
+        assert!(allowed("sort -u names.txt | uniq -c | head"));
         // Pipelines and sequences compose.
         assert!(allowed("orx runs | head -5; echo ok && git status"));
         // No-space pipes parse the same way the shell parses them.
@@ -569,6 +723,13 @@ mod tests {
         assert!(!allowed("| head")); // no producer
         assert!(!allowed("cargo metadata | head")); // unknown producer
         assert!(!allowed("head -1 f | orx runs")); // orx is not a consumer
+                                                   // `sort` and `uniq` take an output file as an argument.
+        assert!(!allowed("sort -o important.txt /dev/null"));
+        assert!(!allowed("sort --output=important.txt names.txt"));
+        assert!(!allowed("sort -ro important.txt names.txt"));
+        assert!(!allowed("sort --compress-program=sh names.txt"));
+        assert!(!allowed("uniq source.txt important.txt"));
+        assert!(!allowed("cat names.txt | sort -o important.txt"));
     }
 
     #[test]
@@ -701,7 +862,7 @@ mod tests {
             );
         }
         // The verbs with mixed read/write subcommands must also be real.
-        for verb in ["project", "exp"] {
+        for verb in ["project", "exp", "agents", "alphaxiv", "instructions"] {
             assert!(real.contains(verb), "`{verb}` is not a real orx command");
         }
     }

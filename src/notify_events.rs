@@ -464,6 +464,8 @@ mod tests {
             repo_path: "/tmp/proj".into(),
             run_command: None,
             paper_id: None,
+            icon: None,
+            proposal: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -483,11 +485,15 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             chat_session_id: None,
+            archived: false,
         }
     }
 
     fn descriptor() -> BackendDescriptor {
         BackendDescriptor {
+            cancellation_accepted: false,
+            monitoring_error: None,
+            rental_lease: None,
             kind: "sge_job".into(),
             namespace: Some("login1".into()),
             job_id: Some("12345".into()),
@@ -504,8 +510,12 @@ mod tests {
             source_digest: None,
             source_path: None,
             source_size: None,
+            cpus_per_task: None,
+            mem: None,
             run_dir: None,
+            remote_root: None,
             ssh_container: None,
+            unknown: Default::default(),
         }
     }
 
@@ -524,6 +534,7 @@ mod tests {
             commit_sha: None,
             result_markdown: None,
             cancel_requested: false,
+            cancel_reason: None,
             chat_session_id: None,
         }
     }

@@ -1,10 +1,11 @@
 export type Pane =
   | { kind: "home"; view: "experiments" | "files" | "artifacts" | "terminal" }
-  | { kind: "experiment"; experimentId: string; view: "overview" | "terminal"; runId?: string }
+  | { kind: "experiment"; experimentId: string; view: "overview" | "terminal" | "trackio"; runId?: string }
   | { kind: "file"; path: string; source?: "repo" | "artifacts" | "abs"; sessionId?: string; ref?: string; line?: number; branchLabel?: string }
   | { kind: "code"; experimentId: string; branch: string; view: "files" | "changes" }
   | { kind: "plan"; sessionId: string; promptId: string }
-  | { kind: "subagent"; sessionId: string; spawnPartId: string };
+  | { kind: "subagent"; sessionId: string; spawnPartId: string }
+  | { kind: "side"; sessionId: string | null };
 
 export interface TaskWorkspace {
   tabs: Pane[];
@@ -19,6 +20,8 @@ export interface TaskWorkspace {
   panelMax: boolean;
   /** Last React Flow viewport for the experiments tree, if it was opened. */
   treeViewport?: { x: number; y: number; zoom: number } | null;
+  /** The terminal tab's shell on the server, so a reload returns to it. */
+  terminalId?: string;
 }
 
 export interface ProjectWorkspace {
@@ -36,11 +39,14 @@ export interface GlobalWorkspace {
   lastLocation: string | null;
   railOpen: boolean;
   panelWidth: number;
+  railWidth?: number;
   experimentsView: "tree" | "table";
 }
 
-export const settingsTabs = ["settings", "harnesses", "projects", "compute", "instances", "environment", "git", "storage"] as const;
+export const settingsTabs = ["settings", "agents", "compute", "integrations", "openresearch", "instances", "environment", "storage", "project"] as const;
 export type SettingsSection = typeof settingsTabs[number];
+/** Sections earlier versions linked to and saved as the last location. */
+const renamedSettingsSections: Record<string, SettingsSection> = { harnesses: "agents", projects: "integrations" };
 export const isSettingsSection = (value: unknown): value is SettingsSection =>
   settingsTabs.some((tab) => tab === value);
 
@@ -58,7 +64,7 @@ export function parsePane(value: unknown): Pane | undefined {
         return { kind: "home", view: value.view };
       break;
     case "experiment":
-      if (only("kind", "experimentId", "view", "runId") && nonempty(value.experimentId) && (value.view === "overview" || value.view === "terminal") && optionalString(value.runId))
+      if (only("kind", "experimentId", "view", "runId") && nonempty(value.experimentId) && (value.view === "overview" || value.view === "terminal" || value.view === "trackio") && optionalString(value.runId))
         return { kind: "experiment", experimentId: value.experimentId, view: value.view, ...(nonempty(value.runId) ? { runId: value.runId } : {}) };
       break;
     case "file":
@@ -78,6 +84,9 @@ export function parsePane(value: unknown): Pane | undefined {
       break;
     case "subagent":
       if (only("kind", "sessionId", "spawnPartId") && nonempty(value.sessionId) && nonempty(value.spawnPartId)) return { kind: "subagent", sessionId: value.sessionId, spawnPartId: value.spawnPartId };
+      break;
+    case "side":
+      if (only("kind", "sessionId") && (value.sessionId === null || nonempty(value.sessionId))) return { kind: "side", sessionId: value.sessionId };
   }
 }
 
@@ -100,7 +109,10 @@ export function parseDestination(pathname: string): Destination | null {
   if (parts.length === 3 || (parts.length === 4 && parts[3] === "")) return { kind: "resume", projectId };
   if (parts.length === 4 && parts[3] === "skills") return { kind: "skills", projectId };
   if (parts.length === 5 && parts[3] === "tasks" && validId(leaf)) return { kind: "task", projectId, ...(leaf === "new" ? {} : { sessionId: leaf }) };
-  if (parts.length === 5 && parts[3] === "settings" && isSettingsSection(leaf)) return { kind: "settings", projectId, section: leaf };
+  if (parts.length === 5 && parts[3] === "settings") {
+    const section = renamedSettingsSections[leaf] ?? leaf;
+    if (isSettingsSection(section)) return { kind: "settings", projectId, section };
+  }
   return null;
 }
 

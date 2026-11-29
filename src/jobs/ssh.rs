@@ -3,40 +3,64 @@
 //! No scheduler: the target is a plain server you can `ssh` into. Everything
 //! shells out to the `ssh` binary (like the k8s backend shells out to
 //! `kubectl`), so auth is your `~/.ssh/config` + agent/keys — orx never reads a
-//! key. On unix, connections are multiplexed (ControlMaster) so the many status/log
-//! polls reuse one TCP session instead of a handshake apiece.
-//! Win32-OpenSSH cannot, so on Windows background calls need an agent key or no passphrase.
+//! key. A detached local service shares one persistent helper channel per target.
+//! Unix attaches only to an authenticated master; Windows keeps the explicitly
+//! authenticated ssh process alive. Background user-host work never logs in.
 //!
-//! The handle is a remote run directory `~/.orx/runs/<run_id>/` holding:
+//! A run from orx 0.2 lives in a remote run directory `<root>/runs/<run_id>/` (root defaults to
+//! `~/.orx`) holding:
 //!   run.sh      the launcher (exported env + snapshot-and-run payload)
 //!   log         merged stdout/stderr
 //!   pid         the detached process-group leader
 //!   exit_code   written when the payload finishes
-//! A restarted `orx supervise` reattaches purely from that directory.
 
+pub(crate) mod cleanup;
 mod container;
+pub(crate) mod hosts;
+#[cfg(unix)]
+mod prepared;
+pub(crate) mod service;
+#[cfg(unix)]
+pub(crate) mod sharing;
 pub use container::{
     resolve as resolve_container, validate_reference as validate_container_reference, ContainerRun,
 };
 
-use std::collections::HashMap;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
 
-use tokio::process::Command;
-
 use crate::error::{anyhow, Result};
+
+const ROUTE_FIELDS: &str = "hostname|user|port|controlpath|proxyjump|proxycommand|identityfile|certificatefile|identityagent|identitiesonly|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|preferredauthentications|gssapiauthentication|hostbasedauthentication|hostkeyalias|stricthostkeychecking|userknownhostsfile|globalknownhostsfile|hostkeyalgorithms|pubkeyacceptedalgorithms|proxyusefdpass|bindaddress|bindinterface";
+
+fn route_configuration(output: &str) -> String {
+    // Match final can repeat unrelated list settings such as SendEnv.
+    output
+        .lines()
+        .filter(|line| {
+            line.split_once(' ')
+                .is_some_and(|(key, _)| ROUTE_FIELDS.split('|').any(|field| field == key))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 /// Keep sockets out of config paths, which can exceed macOS's 104-byte limit.
 #[cfg(unix)]
 fn control_dir() -> PathBuf {
+    control_dir_for(&crate::config::config_dir())
+}
+
+#[cfg(unix)]
+fn control_dir_for(config_dir: &std::path::Path) -> PathBuf {
     use std::hash::{Hash as _, Hasher as _};
 
     let uid = unsafe { libc::geteuid() };
     let mut namespace = std::collections::hash_map::DefaultHasher::new();
-    crate::config::config_dir().hash(&mut namespace);
+    config_dir.hash(&mut namespace);
     PathBuf::from("/tmp").join(format!("orx-ssh-{uid}-{:08x}", namespace.finish() as u32))
 }
 
@@ -70,17 +94,58 @@ fn prepare_control_dir() -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-pub struct ResolvedLaunch {
-    pub target: SshTarget,
-    pub container: Option<ContainerRun>,
-}
-
 pub fn validate_host_options(options: &crate::config::SshHostSettings) -> Result<()> {
     if let Some(reference) = &options.container {
         validate_container_reference(reference)?;
     }
+    if let Some(root) = &options.remote_root {
+        validate_remote_root(root)?;
+    }
     Ok(())
+}
+
+/// A configured remote storage root: absolute and free of shell metacharacters,
+/// so it stays one path however a remote shell or batch script reads it.
+pub fn validate_remote_root(root: &str) -> Result<()> {
+    let components = root.strip_prefix('/').map(|rest| rest.split('/'));
+    let valid = components.is_some_and(|mut components| {
+        components.all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-+@".contains(c))
+        })
+    });
+    if !valid {
+        return Err(anyhow!(
+            "Remote storage root must be an absolute path like /scratch/<user>/orx (letters, digits, . _ - + @; no trailing slash)."
+        ));
+    }
+    Ok(())
+}
+
+/// A run's remote dir: under the configured root, or `$HOME`-relative by default.
+pub fn remote_run_dir(root: Option<&str>, run_id: &str) -> String {
+    match root {
+        Some(root) => format!("{root}/runs/{run_id}"),
+        None => format!(".orx/runs/{run_id}"),
+    }
+}
+
+fn remote_source_dir(root: Option<&str>) -> String {
+    match root {
+        Some(root) => format!("{root}/source"),
+        None => ".orx/source".into(),
+    }
+}
+
+/// One shell word for a remote path; relative paths resolve against `$HOME`.
+pub(crate) fn shell_path(path: &str) -> String {
+    if path.starts_with('/') {
+        sh_quote(path)
+    } else {
+        format!("\"$HOME/{path}\"")
+    }
 }
 
 pub fn resolve_options(
@@ -102,44 +167,34 @@ pub fn resolve_options(
     } else {
         args.container.clone().or_else(|| saved.container.clone())
     };
-    let options = crate::config::SshHostSettings { container };
+    let options = crate::config::SshHostSettings { container, ..saved };
     validate_host_options(&options)?;
     Ok((host, options))
-}
-
-pub async fn resolve_launch(args: &crate::ExpRunArgs) -> Result<ResolvedLaunch> {
-    let settings = crate::config::ssh_settings()?;
-    let (host, options) = resolve_options(args, &settings)?;
-    let target = SshTarget::alias(&host);
-    let host_check = preflight(&target).await;
-    if !host_check.reachable || !host_check.tools_found {
-        return Err(anyhow!(
-            "{}",
-            host_check
-                .error
-                .unwrap_or_else(|| "SSH host needs bash and tar.".into())
-        ));
-    }
-    let container = match options.container {
-        Some(reference) => Some(container::resolve(&target, &reference).await?),
-        None => None,
-    };
-    Ok(ResolvedLaunch { target, container })
 }
 
 /// An ssh endpoint. The classic ssh backend connects by `~/.ssh/config` alias
 /// (`SshTarget::alias`); backends that learn an endpoint at runtime (an
 /// OpenResearch box on a provider-assigned host:port) pass an explicit
 /// `user@host` plus the options no config file knows about.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SshTarget {
+    #[serde(skip)]
+    pub(crate) transport:
+        Option<std::sync::Arc<crate::engine::adapters::openresearch::LegacyTransport>>,
     /// What goes after `--`: an alias, or `user@host`.
     pub dest: String,
+    #[serde(default)]
+    pub managed_generation: Option<String>,
+    #[serde(default)]
+    pub auth_agent: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
     /// Extra ssh args before `--` (e.g. `["-p", "2222", "-o", …]`).
     pub extra_opts: Vec<String>,
     /// Whether batch calls to this endpoint can authenticate unaided. Defaults
     /// to [`SecondFactor::None`] from both constructors, so every backend that
     /// predates this field is unchanged.
+    #[serde(default)]
     pub second_factor: SecondFactor,
 }
 
@@ -152,7 +207,7 @@ pub struct SshTarget {
 /// one, the server asks for stage two, and the client has nothing left to
 /// offer. A multiplexed session skips authentication entirely, which is why a
 /// live ControlMaster — not a key — is the real credential on such a host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SecondFactor {
     /// A key or agent is sufficient; `BatchMode=yes` authenticates cold. Every
     /// backend other than SGE.
@@ -182,10 +237,20 @@ pub enum HostKeyPolicy {
 }
 
 impl SshTarget {
+    pub fn for_run(mut self, run_id: &str) -> Self {
+        self.run_id = Some(run_id.to_owned());
+        self
+    }
+
     /// A bare alias — `~/.ssh/config` alone decides the endpoint.
     pub fn alias(host: &str) -> Self {
         Self {
             dest: host.to_string(),
+            managed_generation: None,
+            auth_agent: crate::local::shell_env::var("SSH_AUTH_SOCK")
+                .map(|value| value.to_string_lossy().into_owned()),
+            run_id: None,
+            transport: None,
             extra_opts: Vec::new(),
             second_factor: SecondFactor::None,
         }
@@ -224,6 +289,11 @@ impl SshTarget {
             dest,
             extra_opts,
             second_factor: SecondFactor::None,
+            managed_generation: None,
+            auth_agent: crate::local::shell_env::var("SSH_AUTH_SOCK")
+                .map(|value| value.to_string_lossy().into_owned()),
+            run_id: None,
+            transport: None,
         }
     }
 }
@@ -241,12 +311,18 @@ fn discarded_known_hosts() -> std::path::PathBuf {
 
 #[cfg(unix)]
 fn control_path(target: &SshTarget) -> PathBuf {
+    if target.extra_opts.is_empty() {
+        return prepared::cached(target)
+            .map(|connection| control_dir().join(connection.publication.socket_name))
+            .unwrap_or_else(|| control_dir().join("%C"));
+    }
     // A 16-hex hash leaves room for ssh's temporary bind suffix. It folds in
     // the extra opts so different ports never share a control socket.
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     target.dest.hash(&mut h);
     target.extra_opts.hash(&mut h);
+    target.auth_agent.hash(&mut h);
     control_dir().join(format!("{:016x}", h.finish()))
 }
 
@@ -264,6 +340,39 @@ fn control_path(target: &SshTarget) -> PathBuf {
 /// after `Interval * CountMax` (~90s) the master exits, its control socket
 /// goes away, and callers get a prompt error they can recover from.
 fn ssh_opts(target: &SshTarget, batch: bool) -> Vec<String> {
+    #[cfg(unix)]
+    if target.extra_opts.is_empty() {
+        if let Some(connection) = prepared::cached(target) {
+            return ssh_opts_prepared(target, batch, &connection);
+        }
+    }
+    ssh_options(target, batch, multiplexing_opts(target), None)
+}
+
+#[cfg(unix)]
+fn ssh_opts_prepared(
+    target: &SshTarget,
+    batch: bool,
+    connection: &prepared::Prepared,
+) -> Vec<String> {
+    ssh_options(
+        target,
+        batch,
+        multiplexing_opts_for(
+            &connection
+                .path
+                .with_file_name(&connection.publication.socket_name),
+        ),
+        Some(&connection.snapshot),
+    )
+}
+
+fn ssh_options(
+    target: &SshTarget,
+    batch: bool,
+    multiplexing: Vec<String>,
+    config: Option<&std::path::Path>,
+) -> Vec<String> {
     let mut opts = vec![
         "-o".into(),
         format!("BatchMode={}", if batch { "yes" } else { "no" }),
@@ -273,21 +382,30 @@ fn ssh_opts(target: &SshTarget, batch: bool) -> Vec<String> {
         "ServerAliveInterval=30".into(),
         "-o".into(),
         "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "TCPKeepAlive=yes".into(),
     ];
-    opts.extend(multiplexing_opts(target));
+    opts.extend(multiplexing);
     opts.extend(target.extra_opts.iter().cloned());
+    let config = config.map_or_else(crate::config::ssh_config, std::path::Path::to_path_buf);
+    opts.extend(["-F".into(), config.to_string_lossy().into_owned()]);
     opts
 }
 
 #[cfg(unix)]
 fn multiplexing_opts(target: &SshTarget) -> Vec<String> {
+    multiplexing_opts_for(&control_path(target))
+}
+
+#[cfg(unix)]
+fn multiplexing_opts_for(path: &std::path::Path) -> Vec<String> {
     vec![
         "-o".into(),
         "ControlMaster=auto".into(),
         "-o".into(),
-        format!("ControlPath={}", control_path(target).display()),
+        format!("ControlPath={}", path.display()),
         "-o".into(),
-        "ControlPersist=600".into(),
+        "ControlPersist=86400".into(),
     ]
 }
 
@@ -327,10 +445,115 @@ pub(crate) fn forward_args(
     Ok(args)
 }
 
-/// Arguments for the short interactive login opened by Settings. `true` ends
-/// the visible session after authentication while ControlPersist keeps its
-/// master available to the batch-mode calls below — on Windows there is no
-/// master, so this only proves the host reachable and primes nothing.
+pub(crate) struct InteractiveConnection {
+    pub args: Vec<String>,
+    #[cfg(unix)]
+    _lock: crate::file_lock::FileLock,
+}
+
+/// Retires unusable Unix masters and holds their lock through the interactive login.
+pub(crate) async fn prepare_interactive_connection(
+    target: &SshTarget,
+    persist: Option<u64>,
+    remote_command: Option<String>,
+) -> Result<InteractiveConnection> {
+    prepare_control_dir()?;
+    #[cfg(unix)]
+    let connection = if target.extra_opts.is_empty() {
+        Some(prepared::prepare(target, true).await?)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let path = connection
+        .as_ref()
+        .map(|connection| connection.path.clone())
+        .unwrap_or_else(|| control_path(target));
+    #[cfg(unix)]
+    let options = connection
+        .as_ref()
+        .map(|connection| ssh_opts_prepared(target, false, connection))
+        .unwrap_or_else(|| ssh_opts(target, false));
+    #[cfg(not(unix))]
+    let options = ssh_opts(target, false);
+    #[cfg(unix)]
+    let lock = lock_master(&path).await?;
+    #[cfg(unix)]
+    if control_master(target, &path, &options, "check").await? {
+        if !master_accepts_sessions(target, &path, &options).await?
+            && !control_master(target, &path, &options, "stop").await?
+        {
+            return Err(anyhow!("Could not retire the existing SSH connection; retry Connect once the gateway responds."));
+        }
+    } else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut args = Vec::new();
+    if let Some(seconds) = persist {
+        args.extend(["-o".into(), format!("ControlPersist={seconds}")]);
+    }
+    args.extend(options);
+    args.extend([
+        "--".into(),
+        target.dest.clone(),
+        remote_command.unwrap_or_else(|| "true".into()),
+    ]);
+    Ok(InteractiveConnection {
+        args,
+        #[cfg(unix)]
+        _lock: lock,
+    })
+}
+
+#[cfg(unix)]
+async fn lock_master(path: &std::path::Path) -> Result<crate::file_lock::FileLock> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    Ok(crate::file_lock::FileLock::new(file))
+}
+
+#[cfg(unix)]
+async fn control_master(
+    target: &SshTarget,
+    path: &std::path::Path,
+    options: &[String],
+    operation: &str,
+) -> Result<bool> {
+    let mut command = crate::process::tokio_command("ssh");
+    command
+        .env("ORX_SSH_PROBE", "1")
+        .args(["-O", operation, "-S"])
+        .arg(path)
+        .args(options)
+        .arg("--")
+        .arg(&target.dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(10), command.status())
+        .await
+        .map_err(|_| anyhow!("Timed out trying to {operation} the SSH master; retry Connect once the gateway responds."))?
+        .map_err(|e| anyhow!("Could not {operation} the SSH master: {e}"))?;
+    Ok(status.success())
+}
+
 pub(crate) fn interactive_args(target: &SshTarget) -> Result<Vec<String>> {
     prepare_control_dir()?;
     let mut args = ssh_opts(target, false);
@@ -346,23 +569,12 @@ pub(crate) async fn master_is_running(_target: &SshTarget) -> Result<bool> {
 #[cfg(unix)]
 pub(crate) async fn master_is_running(target: &SshTarget) -> Result<bool> {
     prepare_control_dir()?;
-    let path = control_path(target);
+    let path = resolved_control_path(target).await?;
     if !path.try_exists()? {
         return Ok(false);
     }
-    let status = Command::new("ssh")
-        .args(["-O", "check", "-S"])
-        .arg(path)
-        .arg("--")
-        .arg(&target.dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await
-        .map_err(|e| anyhow!("Could not check the SSH master: {e}"))?;
-    Ok(status.success())
+    let options = ssh_opts(target, true);
+    control_master(target, &path, &options, "check").await
 }
 
 /// A batch call refused to run: this endpoint needs a second factor and its
@@ -497,7 +709,7 @@ pub(crate) async fn ensure_master_headless(target: &SshTarget) -> Result<bool> {
     }
     args.extend(["-T".into(), "--".into(), target.dest.clone(), "true".into()]);
 
-    let mut cmd = Command::new("ssh");
+    let mut cmd = crate::process::tokio_command("ssh");
     cmd.args(args)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env("SSH_ASKPASS", "/nonexistent/orx-never-prompts")
@@ -544,6 +756,68 @@ pub(crate) fn remote_path(dir: &str) -> String {
     }
 }
 
+#[cfg(unix)]
+async fn master_accepts_sessions(
+    target: &SshTarget,
+    path: &std::path::Path,
+    options: &[String],
+) -> Result<bool> {
+    let mut command = crate::process::tokio_command("ssh");
+    command
+        .env("ORX_SSH_PROBE", "1")
+        // Refused mux sessions can fall back to a new transport; this probe must not.
+        .args([
+            "-oBatchMode=yes",
+            "-oControlMaster=no",
+            "-oControlPersist=no",
+            "-oProxyCommand=false",
+            "-oClearAllForwardings=yes",
+            "-oRemoteCommand=none",
+            "-T",
+            "-S",
+        ])
+        .arg(path)
+        .args(options)
+        .args(["--", &target.dest, "echo __ORX_SESSION_OK__"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| anyhow!("Timed out probing the existing SSH connection; retry Connect once the gateway responds."))??;
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "__ORX_SESSION_OK__"))
+}
+
+#[cfg(unix)]
+async fn resolved_control_path(target: &SshTarget) -> Result<PathBuf> {
+    if !target.extra_opts.is_empty() {
+        return Ok(control_path(target));
+    }
+    Ok(prepared::prepare(target, false).await?.path)
+}
+
+pub(crate) fn prepare_sharing_env(cmd: &mut tokio::process::Command) {
+    cmd.env_remove("ORX_SSH_PROBE");
+    #[cfg(unix)]
+    cmd.env("ORX_SSH_CONTROL_DIR", control_dir());
+    #[cfg(not(unix))]
+    cmd.env_remove("ORX_SSH_CONTROL_DIR");
+}
+
+pub(crate) async fn setup_connection_sharing(target: &SshTarget) -> Option<String> {
+    #[cfg(unix)]
+    if target.extra_opts.is_empty() && target.transport.is_none() {
+        return sharing::setup(target).await.err().map(|error| {
+            format!("SSH login succeeded, but connection sharing is unavailable: {error}")
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = target;
+    None
+}
+
 /// Run a command on `target` over ssh, feeding `stdin` if given, returning stdout.
 /// A non-zero exit is an error carrying stderr (the ssh/remote failure reason).
 /// Shared with the slurm backend, which drives a cluster's login node the same
@@ -553,7 +827,15 @@ pub(crate) async fn ssh_run(
     remote_cmd: &str,
     stdin: Option<&str>,
 ) -> Result<String> {
-    ssh_run_bytes(target, remote_cmd, stdin.map(str::as_bytes)).await
+    if target.second_factor == SecondFactor::Required {
+        return direct_run(target, remote_cmd, stdin).await;
+    }
+    if let Some(transport) = &target.transport {
+        return transport
+            .execute(remote_cmd, stdin.map(str::as_bytes).unwrap_or_default())
+            .await;
+    }
+    service::execute(target, remote_cmd, stdin.map(str::as_bytes)).await
 }
 
 /// Ceiling on one non-streaming remote command.
@@ -567,7 +849,15 @@ pub(crate) async fn ssh_run(
 /// whose log silently stops advancing until someone notices by eye.
 const SSH_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
 
-async fn ssh_run_bytes(
+pub(crate) async fn direct_run(
+    target: &SshTarget,
+    command: &str,
+    input: Option<&str>,
+) -> Result<String> {
+    direct_run_bytes(target, command, input.map(str::as_bytes)).await
+}
+
+pub(crate) async fn direct_run_bytes(
     target: &SshTarget,
     remote_cmd: &str,
     stdin: Option<&[u8]>,
@@ -595,7 +885,12 @@ async fn ssh_run_bytes_inner(
 ) -> Result<String> {
     prepare_control_dir()?;
     require_master(target).await?;
-    let mut cmd = Command::new("ssh");
+    #[cfg(unix)]
+    if target.extra_opts.is_empty() {
+        prepared::prepare(target, false).await?;
+    }
+    let mut cmd = crate::process::tokio_command("ssh");
+    cmd.env("ORX_SSH_PROBE", "1");
     cmd.args(ssh_opts(target, true))
         .arg("--")
         .arg(&target.dest)
@@ -660,7 +955,7 @@ async fn ssh_run_file(
 ) -> Result<String> {
     prepare_control_dir()?;
     require_master(target).await?;
-    let mut child = Command::new("ssh")
+    let mut child = crate::process::tokio_command("ssh")
         .args(ssh_opts(target, true))
         .arg("--")
         .arg(&target.dest)
@@ -742,14 +1037,10 @@ pub async fn stage_source_under(
         );
         ssh_run_file(target, &upload, archive).await?;
     }
-    if let Some(container) = container {
-        container.require_running(target).await?;
-        let path = sh_quote(&container.run_dir);
-        let extract = container.exec(&format!("set -e; umask 077; mkdir -p {path}/repo; chmod 700 {path} {path}/repo; tar -xf - -C {path}/repo"));
-        // Start the bound here too: submission may fail before detached launch.
-        let launch_tmp = remote_path(&format!("{dir}/launch_time.tmp"));
-        let launch = remote_path(&format!("{dir}/launch_time"));
-        ssh_run(target, &format!("umask 077; mkdir -p {d} && chmod 700 {d} && {extract} < {c} && date +%s > {launch_tmp} && mv {launch_tmp} {launch}"), None).await?;
+    if let Some(_container) = container {
+        return Err(anyhow!(
+            "Containers are not supported with stage_source_under"
+        ));
     } else {
         ssh_run(
             target,
@@ -763,136 +1054,6 @@ pub async fn stage_source_under(
         .await?;
     }
     Ok(dir)
-}
-
-/// Single-quote a value for safe embedding in the remote bash script.
-pub(crate) fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-pub struct SshJobSpec {
-    /// Where to run: a config alias (the ssh backend) or an explicit endpoint.
-    pub target: SshTarget,
-    /// Names the remote run dir `~/.orx/runs/<run_id>`.
-    pub run_id: String,
-    /// The shared snapshot-and-run payload (`bash` script body).
-    pub script: String,
-    /// Exported inside run.sh on the remote (tokens, synced env).
-    pub env: HashMap<String, String>,
-    pub container: Option<ContainerRun>,
-}
-
-#[derive(Debug)]
-pub struct LaunchUncertain;
-
-impl std::fmt::Display for LaunchUncertain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SSH launch acknowledgement failed")
-    }
-}
-
-impl std::error::Error for LaunchUncertain {}
-
-/// Submit the job: write run.sh, launch it detached, record its pid. Returns
-/// the remote run dir (relative to `$HOME`) — the reattach handle.
-pub async fn run_job(spec: &SshJobSpec) -> Result<String> {
-    let dir = format!(".orx/runs/{}", spec.run_id);
-    let env = super::default_python_env(&spec.env);
-    let exports: String = env
-        .iter()
-        .map(|(k, v)| format!("export {}={}", k, sh_quote(v)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let run_sh = if let Some(container) = &spec.container {
-        container.require_running(&spec.target).await?;
-        let inner = container::inner_script(container, &exports, &spec.script);
-        container::upload_script(&spec.target, container, &inner).await?;
-        container::host_script(&dir, container)
-    } else {
-        let script = &spec.script;
-        // A payload exit must leave the outer shell alive to record its status.
-        format!("#!/usr/bin/env bash\ncd \"$HOME/{dir}\" || exit 97\n(\n{exports}\n{script}\n) > log 2>&1\necho $? > exit_code\n")
-    };
-
-    // Create the dir (owner-only) and write run.sh from stdin.
-    let setup = format!(
-        "umask 077; mkdir -p \"$HOME/{dir}\" && chmod 700 \"$HOME/{dir}\" && cat > \"$HOME/{dir}/run.sh\"",
-    );
-    ssh_run(&spec.target, &setup, Some(&run_sh)).await?;
-
-    // The container host wrapper records its own PID; direct runs retain the existing launcher.
-    let launch = if spec.container.is_some() {
-        format!("cd \"$HOME/{dir}\" && date +%s > launch_time.tmp && mv launch_time.tmp launch_time && {{ if command -v setsid >/dev/null 2>&1; then setsid bash run.sh </dev/null >/dev/null 2>&1 & else nohup bash run.sh </dev/null >/dev/null 2>&1 & fi; }}")
-    } else {
-        format!("cd \"$HOME/{dir}\" && if command -v setsid >/dev/null 2>&1; then setsid bash run.sh </dev/null >/dev/null 2>&1 & else nohup bash run.sh </dev/null >/dev/null 2>&1 & fi; echo $! > pid")
-    };
-    ssh_run(&spec.target, &launch, None)
-        .await
-        .map_err(|error| error.context(LaunchUncertain))?;
-    Ok(dir)
-}
-
-/// Job state in the shared stage vocabulary (see `jobs::stage_to_run_status`).
-#[derive(Debug, Clone)]
-pub struct JobState {
-    pub stage: String,
-    pub message: Option<String>,
-}
-
-pub async fn inspect_job(
-    target: &SshTarget,
-    dir: &str,
-    container: Option<&ContainerRun>,
-) -> Result<JobState> {
-    match container {
-        Some(container) => container::inspect(target, dir, container).await,
-        None => inspect_host_job(target, dir).await,
-    }
-}
-
-async fn inspect_host_job(target: &SshTarget, dir: &str) -> Result<JobState> {
-    // exit_code present -> finished; pid alive -> running; pid dead & no
-    // exit_code -> killed/crashed; no pid yet -> just starting.
-    let cmd = format!(
-        "d={d}; \
-         if [ -f \"$d/exit_code\" ]; then echo \"EXIT $(cat \"$d/exit_code\")\"; \
-         elif [ -f \"$d/pid\" ] && kill -0 \"$(cat \"$d/pid\")\" 2>/dev/null; then echo RUNNING; \
-         elif [ -f \"$d/pid\" ]; then echo DEAD; else echo PENDING; fi",
-        d = remote_path(dir),
-    );
-    let out = ssh_run(target, &cmd, None).await?;
-    Ok(parse_job_state(out.trim()))
-}
-
-fn parse_job_state(out: &str) -> JobState {
-    if let Some(code) = out.strip_prefix("EXIT ") {
-        let code: i32 = code.trim().parse().unwrap_or(-1);
-        return if code == 0 {
-            JobState {
-                stage: "COMPLETED".into(),
-                message: None,
-            }
-        } else {
-            JobState {
-                stage: "ERROR".into(),
-                message: Some(format!("exited with code {code}")),
-            }
-        };
-    }
-    match out {
-        "RUNNING" | "PENDING" => JobState {
-            stage: "RUNNING".into(),
-            message: None,
-        },
-        "DEAD" => JobState {
-            stage: "ERROR".into(),
-            message: Some("process died without an exit code (killed?)".into()),
-        },
-        other => JobState {
-            stage: "RUNNING".into(),
-            message: Some(format!("unexpected inspect output: {other}")),
-        },
-    }
 }
 
 /// One poll of the remote log past `skip` lines. Unlike the streaming backends
@@ -920,51 +1081,62 @@ pub async fn stream_logs(
     Ok(seen)
 }
 
-/// How long the remote run's `log` has gone unwritten, by the remote's own
-/// clock (`date` against the file's mtime, so a skewed clock here cannot
-/// matter). The supervisor's local mirror only moves when a complete line
-/// arrives, which a progress bar redrawing one `\r`-terminated line never
-/// produces; this asks the file itself. `None` when it cannot be told — the
-/// file is not there yet, the host is unreachable, or the answer is garbled.
-pub async fn log_age(target: &SshTarget, dir: &str) -> Option<Duration> {
-    let log = format!("{}/log", remote_path(dir));
-    // GNU `stat -c`, then BSD `stat -f`.
-    let cmd = format!(
-        "m=$(stat -c %Y {log} 2>/dev/null || stat -f %m {log} 2>/dev/null) \
-         && echo $(( $(date +%s) - m ))"
-    );
-    let out = tokio::time::timeout(Duration::from_secs(20), ssh_run(target, &cmd, None))
-        .await
-        .ok()?
-        .ok()?;
-    parse_log_age(&out)
-}
-
 /// A negative age (the file is stamped in the remote's future) counts as fresh.
+#[cfg(test)]
 fn parse_log_age(out: &str) -> Option<Duration> {
     let secs: i64 = out.trim().parse().ok()?;
     Some(Duration::from_secs(secs.max(0) as u64))
 }
 
-/// Cancel = TERM the process group if we have one (setsid case), else the pid
-/// (nohup fallback). The negative-pid form targets the whole group.
-pub async fn cancel_job(
-    target: &SshTarget,
-    dir: &str,
-    container: Option<&ContainerRun>,
-) -> Result<()> {
-    if let Some(container) = container {
-        container::cancel(target, container).await?;
-    }
-
-    let cmd = format!(
-        "p=$(cat {d}/pid 2>/dev/null); \
-         [ -n \"$p\" ] && {{ kill -TERM -\"$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null; }}; true",
-        d = remote_path(dir),
-    );
-    ssh_run(target, &cmd, None).await?;
-    Ok(())
+/// Single-quote a value for safe embedding in the remote bash script.
+pub(crate) fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
+
+const HOST_PROCESS_HELPERS: &str = r#"
+host_process_alive() {
+    local p="$1" stat fields pgid state file
+    if [ -r "/proc/$p/stat" ]; then
+        IFS= read -r stat < "/proc/$p/stat" || return 1
+        stat=${stat##*) }
+        read -ra fields <<< "$stat"
+        if [ "${fields[0]}" != Z ] && [ "${fields[0]}" != X ]; then return 0; fi
+        if [ "${fields[2]}" = "$p" ]; then
+            for file in /proc/[0-9]*/stat; do
+                IFS= read -r stat < "$file" 2>/dev/null || continue
+                stat=${stat##*) }
+                read -ra fields <<< "$stat"
+                if [ "${fields[2]}" = "$p" ] && [ "${fields[0]}" != Z ] && [ "${fields[0]}" != X ]; then return 0; fi
+            done
+            return 1
+        fi
+        return 1
+    else
+        stat=$(ps -o pgid= -o stat= -p "$p" 2>/dev/null) || return 1
+        read -r pgid state <<< "$stat"
+        if [[ $state != Z* && $state != X* ]]; then return 0; fi
+        if [ "$pgid" = "$p" ]; then
+            ps -e -o pgid= -o stat= | awk -v p="$p" '$1 == p && $2 !~ /^[ZX]/ { alive=1 } END { exit !alive }'
+        else
+            return 1
+        fi
+    fi
+}
+
+host_group_alive() {
+    local p="$1" file stat fields
+    if [ -d /proc ]; then
+        for file in /proc/[0-9]*/stat; do
+            IFS= read -r stat < "$file" 2>/dev/null || continue
+            stat=${stat##*) }
+            read -ra fields <<< "$stat"
+            if [ "${fields[2]}" = "$p" ] && [ "${fields[0]}" != Z ] && [ "${fields[0]}" != X ]; then return 0; fi
+        done
+        return 1
+    fi
+    ps -e -o pgid= -o stat= 2>/dev/null | awk -v p="$p" '$1 == p && $2 !~ /^[ZX]/ { alive=1 } END { exit !alive }'
+}
+"#;
 
 /// Per-host readiness for the Settings UI: can we reach it and execute snapshots?
 pub struct SshPreflight {
@@ -984,6 +1156,9 @@ pub async fn preflight(target: &SshTarget) -> SshPreflight {
     .await
     {
         Ok(out) => {
+            if let Some(warning) = setup_connection_sharing(target).await {
+                eprintln!("orx: warning: {warning}");
+            }
             let missing_tools = [("MISSING_BASH", "bash"), ("MISSING_TAR", "tar")]
                 .into_iter()
                 .filter(|(marker, _)| out.contains(marker))
@@ -1016,13 +1191,146 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_roots_are_absolute_plain_paths() {
+        for root in ["/scratch/me/orx", "/data/user.name/orx-1", "/gpfs/a+b@c"] {
+            validate_remote_root(root).unwrap();
+        }
+        for root in [
+            "",
+            "/",
+            "scratch/orx",
+            "~/orx",
+            "/scratch/orx/",
+            "/scratch//orx",
+            "/scratch/../etc",
+            "/scratch/$USER",
+            "/scratch/a b",
+            "/scratch/`id`",
+            "/scratch/x;rm",
+            "/scratch/'q'",
+        ] {
+            assert!(validate_remote_root(root).is_err(), "{root}");
+        }
+        assert_eq!(remote_run_dir(None, "r1"), ".orx/runs/r1");
+        assert_eq!(
+            remote_run_dir(Some("/scratch/orx"), "r1"),
+            "/scratch/orx/runs/r1"
+        );
+        assert_eq!(shell_path(".orx/runs/r1"), "\"$HOME/.orx/runs/r1\"");
+        assert_eq!(shell_path("/scratch/orx/runs/r1"), "'/scratch/orx/runs/r1'");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_login_removes_orphaned_sockets_and_broken_symlinks() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let target = SshTarget::alias(&format!("orx-test-{}", uuid::Uuid::new_v4()));
+        prepare_control_dir().unwrap();
+        let path = resolved_control_path(&target).await.unwrap();
+        drop(UnixListener::bind(&path).unwrap());
+        prepare_interactive_connection(&target, None, None)
+            .await
+            .unwrap();
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        symlink(path.with_extension("missing"), &path).unwrap();
+        let args = prepare_interactive_connection(&target, Some(120), None)
+            .await
+            .unwrap();
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        assert_eq!(args.args[..2], ["-o", "ControlPersist=120"]);
+        let socket = UnixListener::bind(&path).unwrap();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            prepare_interactive_connection(&target, None, None)
+        )
+        .await
+        .is_err());
+        assert!(path.exists());
+        drop(socket);
+        drop(args);
+        assert!(prepare_interactive_connection(&target, None, None)
+            .await
+            .is_ok());
+        let opts = ssh_opts(&target, true);
+        for option in [
+            "ServerAliveInterval=30",
+            "ServerAliveCountMax=3",
+            "TCPKeepAlive=yes",
+        ] {
+            assert!(opts.iter().any(|value| value == option));
+        }
+    }
+
+    /// Replaces a forked child with `sleep`. Sleeping in place would hold every descriptor the
+    /// test process had open, so other tests' pipes, sockets and locks would not close.
+    #[cfg(unix)]
+    fn exec_sleep() -> ! {
+        let argv = [c"sleep".as_ptr(), c"60".as_ptr(), std::ptr::null()];
+        unsafe {
+            libc::execv(c"/bin/sleep".as_ptr(), argv.as_ptr());
+            libc::_exit(127)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_probe_waits_for_live_group_members() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::setsid() };
+            let member = unsafe { libc::fork() };
+            if member == 0 {
+                exec_sleep();
+            }
+            unsafe { libc::_exit(0) };
+        }
+
+        let mut zombie = false;
+        for _ in 0..100 {
+            let output = crate::process::command("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            zombie = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .starts_with('Z');
+            if zombie {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alive = || {
+            crate::process::command("bash")
+                .arg("-c")
+                .arg(format!("{HOST_PROCESS_HELPERS}\nhost_process_alive {pid}"))
+                .status()
+                .unwrap()
+                .success()
+        };
+        let with_member = alive();
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let mut without_member = false;
+        for _ in 0..100 {
+            if !alive() {
+                without_member = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert!(zombie);
+        assert!(with_member);
+        assert!(without_member);
+    }
+
+    #[test]
     fn alias_target_adds_no_extra_opts() {
         let target = SshTarget::alias("mybox");
         assert_eq!(target.dest, "mybox");
         assert!(target.extra_opts.is_empty());
-        // No `-p`/`-o Strict…` beyond the shared multiplexing opts.
-        // BatchMode, ConnectTimeout, ServerAliveInterval, ServerAliveCountMax
-        let shared = 8 + multiplexing_opts(&target).len();
+        // No `-p`/`-o Strict…` beyond the shared multiplexing opts and `-F`.
+        let shared = 12 + multiplexing_opts(&target).len();
         assert_eq!(ssh_opts(&target, true).len(), shared);
     }
 
@@ -1062,7 +1370,7 @@ mod tests {
         let opts = multiplexing_opts(&SshTarget::alias("cluster"));
         assert_eq!(opts[0..2], ["-o", "ControlMaster=auto"]);
         assert!(opts[3].starts_with("ControlPath="));
-        assert_eq!(opts[4..6], ["-o", "ControlPersist=600"]);
+        assert_eq!(opts[4..6], ["-o", "ControlPersist=86400"]);
     }
 
     /// Present and off, not absent: a user's own ssh_config would otherwise
@@ -1089,6 +1397,11 @@ mod tests {
         };
         let mk = |port: &str| SshTarget {
             dest: "root@h".to_string(),
+            managed_generation: None,
+            auth_agent: crate::local::shell_env::var("SSH_AUTH_SOCK")
+                .map(|value| value.to_string_lossy().into_owned()),
+            run_id: None,
+            transport: None,
             extra_opts: vec!["-p".into(), port.into()],
             second_factor: SecondFactor::None,
         };

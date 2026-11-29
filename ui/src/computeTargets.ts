@@ -11,5 +11,6 @@ export const TARGET_LABELS: Record<ComputeTargetId, () => string> = {
   slurm: m.compute_target_slurm,
   sge: m.compute_target_sge,
   ray: m.compute_target_ray,
+  vercel: m.compute_target_vercel,
   openresearch: m.compute_target_openresearch,
 };

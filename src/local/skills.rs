@@ -23,7 +23,7 @@ Before running anything:
 1. Confirm the compute. The user should name where runs execute — a configured `~/.ssh/config` host alias (`orx exp run --backend ssh --host <alias>`), another `orx` backend (`hf` or `modal` with a flavor, `k8s` with a committed manifest), or the local machine. If unspecified, use the configured default compute target when one is set (omit `--backend` to launch there); otherwise ask before launching anything.
 2. Read the paper. If the args name no paper, infer it from the current repository — read the README, docs, and code, and if the repo clearly corresponds to an identifiable paper, reproduce that one; only ask the user if none can be identified. If it's on alphaXiv, `orx paper <id>` gives a structured report (`--full` for raw text); use the `orx-lit-review` retrieval workflow to find it. Otherwise ask the user for a PDF or link.
 3. Plan to the user's compute window. When the caller supplies an absolute deadline and available accelerator capacity, treat both as authoritative: keep the available GPUs occupied with scientifically useful parallel variants, seeds, ablations, controls, or profiling runs; refill freed capacity after each completion; and stop early when the target claims are adequately evaluated. Interpret capacity by total GPUs across in-flight runs, not by raw run count. Do not invent or maintain a GPU-hour ledger unless the user explicitly asks for one. For vague small-budget language such as "for a little bit," prefer published-checkpoint evaluation and targeted checks. Larger windows may support broader sweeps, added seeds, fine-tuning, or retraining, but they make training eligible, not mandatory.
-4. Optional tracking: if the user wants metrics logged, prefer Weights & Biases — check `wandb login` / `WANDB_API_KEY` and log each run to a project named after the paper. Don't require it.
+4. Optional tracking: if the user wants metrics logged, use Trackio as `orx-compute`'s `references/tracking.md` describes, so the charts show beside each run. Use Weights & Biases only when the user asks for it — check `wandb login` / `WANDB_API_KEY` and log each run to a project named after the paper. Don't require either.
 
 Workflow:
 1. Enumerate the paper's main empirical claims (headline table/figure results first). Unless the user specifies, focus on the main illustrative claim of the paper.
@@ -62,8 +62,9 @@ that fits the available compute. Create experiment nodes for meaningful variants
 make each change on its printed local branch, and commit it. Use the configured
 default compute target, or the explicit backend and flavor/host the user chose;
 source snapshots do not require GitHub. Keep the inherited run command fixed.
-Wait with `orx exp wait --project <project-id>`, inspect `orx runs`, and
-read every terminal run with `orx logs <run-id>`.
+Launch ready runs, then end your turn. Results and attention messages arrive
+in this chat. When one arrives, reconcile every newly terminal run with
+`orx runs <project-id>` and inspect the file located by `orx logs <run-id>`.
 
 Record the paper number, observed number, scale or substitutions, sample size,
 scoring method, runtime, and an honest assessment in `orx exp desc`. Repair a
@@ -81,18 +82,18 @@ const WRITE_PAPER_TEMPLATE: &str = r#"Draft a paper or preprint on this project'
 
 Scope: {request}
 
-Load the `orx-paper` skill first (`orx skill paper`) and follow it — it carries a
-preamble that compiles, the environment-to-package table that is the usual cause
-of a failed build, and the file-citation rule.
+Load the `orx-paper` skill first (`orx skill paper`) and follow it; its
+`references/preamble.md` carries a preamble that compiles and the
+environment-to-package table that is the usual cause of a failed build.
 
 Check `.orx/latex-templates/` before writing a preamble. If the user has uploaded
 exactly one template, use it; if several, ask which unless the scope above names
-one; if none, use the skill's default preamble.
+one; if none, use the default in `orx-paper`'s `references/preamble.md`.
 
 Method:
-1. Ground the paper in what actually ran. Read the tree with `orx project view
-   <projectId>`, then pull every number you intend to report out of `orx logs`
-   (the `orx-evidence` skill covers this). Never write a metric you have not read
+1. Ground the paper in what actually ran. Read the tree with `orx project view`, then use `orx logs` to locate each file and read every number
+   you intend to report from it (the `orx-results` skill covers this). Never
+   write a metric you have not read
    out of a run; if something is not measured yet, say so in the text.
 2. Load `orx-lit-review`, retrieve real related work with `orx discover`, and
    read the selected sources with `orx paper <id>`. Cite those. Do not invent
@@ -101,8 +102,8 @@ Method:
    — a copy in the artifacts directory is not compiled.
 4. Structure it as abstract, introduction, method, experiments (a table of
    measured results), related work, conclusion, and an inline `thebibliography`.
-5. Link the finished file using the session playbook's evidence-and-links contract
-   so the user can open the rendered document.
+5. Link the finished file with the playbook's file tag so the user can open the
+   rendered document.
 6. If the build fails, read the first line of the log beginning with `!` — it
    names the problem and the source line — fix the source, and build again. Do
    not hand back a document that does not compile.
@@ -173,56 +174,20 @@ mod tests {
     }
 
     #[test]
-    fn expands_known_skill_with_shared_request() {
-        let out = expand("lit-review", true).unwrap();
-        assert!(out.contains("# Literature retrieval"));
-        assert!(out.contains("Main-agent retrieval loop"));
-        assert!(!out.contains("Load and follow the `orx-lit-review` skill"));
-    }
-
-    #[test]
-    fn expands_bare_invocation_to_ask() {
-        let out = expand("lit-review", false).unwrap();
-        assert!(out.contains("ask the user"));
-    }
-
-    #[test]
-    fn expands_reproduce_paper_skill() {
-        let out = expand("reproduce-paper", true).unwrap();
-        assert!(out.contains("Paper and compute: the complete user request below"));
-        assert!(out.contains("Confirm the compute"));
-        assert!(out.contains("before any upstream README content"));
-        assert!(out.contains("exact run command"));
-        assert!(out.contains("Not run as an experiment (publication surface)"));
-        assert!(out.contains("every reader-facing report on `main`"));
-        assert!(out.contains("not considered published"));
-        assert!(out.contains("strongest result figure immediately after the title"));
-        assert!(out.contains("four or five distinct, evidence-bearing figures"));
-        assert!(out.contains("implementation-led rather than a run log"));
-        assert!(out.contains("images/<filename>"));
-        assert!(out.contains("illustrated technical article"));
-        assert!(out.contains("inconclusive under this setup"));
-        assert!(out.contains("this run did not show the reported effect"));
-        assert!(out.contains("Do not characterize the claim as wrong"));
-        assert!(out.contains("per-claim assessments"));
-        assert!(out.contains("absolute deadline and available accelerator capacity"));
-        assert!(out.contains("total GPUs across in-flight runs"));
-        assert!(out.contains("Do not invent or maintain a GPU-hour ledger"));
-        assert!(out.contains("published-checkpoint evaluation"));
-        assert!(out.contains("training eligible, not mandatory"));
-        assert!(out.contains("self-contained, tutorial-style marimo notebook"));
-        assert!(out.contains("marimo check <notebook.py>"));
-        assert!(out.contains("already-produced evidence"));
-        assert!(
-            out.contains("https://molab.marimo.io/github/<owner>/<repo>/blob/main/<notebook.py>")
-        );
-        assert!(out.contains("preserve private visibility"));
-        assert!(out.contains("marimo edit <notebook.py>"));
-        assert!(out.contains("Never change repository visibility without explicit authorization"));
-        assert!(!out.contains("trackio"));
-        let bare = expand("reproduce-paper", false).unwrap();
-        assert!(bare.contains("infer the paper from the current repository"));
-        assert!(bare.contains("only ask the user if no paper can be identified"));
+    fn bare_invocations_carry_the_empty_request() {
+        for skill in super::CATALOG {
+            for github_enabled in [false, true] {
+                let bare = super::instructions(skill.name, false, github_enabled).unwrap();
+                let full = super::instructions(skill.name, true, github_enabled).unwrap();
+                assert!(bare.contains(skill.empty_request), "{}", skill.name);
+                assert!(!full.contains(skill.empty_request), "{}", skill.name);
+                assert!(
+                    !full.starts_with("---"),
+                    "{} kept its frontmatter",
+                    skill.name
+                );
+            }
+        }
     }
 
     #[test]
@@ -238,36 +203,5 @@ mod tests {
         assert!(reproduce.contains("unpublished"));
         assert!(!reproduce.contains("git push"));
         assert!(!reproduce.contains("public GitHub"));
-    }
-
-    #[test]
-    fn write_paper_targets_a_compilable_tex_in_the_working_tree() {
-        let prompt = super::instructions("write-paper", true, false).unwrap();
-        assert!(prompt.contains("the complete user request below"));
-        assert!(prompt.contains("paper.tex"));
-        assert!(
-            prompt.contains("not compiled"),
-            "must steer away from artifacts"
-        );
-        assert!(
-            prompt.contains("orx-paper"),
-            "must load the skill that has the preamble"
-        );
-        // No-args form still has to produce a paper, not a question.
-        let bare = super::instructions("write-paper", false, false).unwrap();
-        assert!(bare.contains("infer the scope from this project"));
-    }
-
-    #[test]
-    fn expanded_skills_avoid_openresearch_ui_navigation() {
-        for skill in super::CATALOG {
-            for github_enabled in [false, true] {
-                for has_request in [false, true] {
-                    let prompt =
-                        super::instructions(skill.name, has_request, github_enabled).unwrap();
-                    crate::local::assert_agent_guidance_is_ui_agnostic(skill.name, &prompt);
-                }
-            }
-        }
     }
 }

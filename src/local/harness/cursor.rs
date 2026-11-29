@@ -19,8 +19,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::detect::{
@@ -36,12 +37,12 @@ use super::{
 };
 use crate::error::{anyhow, Result};
 use crate::local::chat::{
-    find_part_mut, harness_log, prepare_env, set_chat_session_env, DeliveryState, PromptAnswer,
-    ResumeCtx, TurnCtx, WirePart, WirePrompt, WireToolState,
+    find_part_mut, prepare_env, set_chat_session_env, DeliveryState, PromptAnswer, ResumeCtx,
+    TurnCtx, WirePart, WirePrompt, WireToolState,
 };
 use crate::local::native_store::{self, NativeStore};
 use crate::local::opencode::{ensure_playbook, PLAYBOOK_REL};
-use crate::local::shell_env::{find_in_dir, find_on_path};
+use crate::local::shell_env::installs;
 
 const CURSOR_REINSTALL: &str = "Reinstall it from cursor.com/install";
 const AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,8 +51,8 @@ const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Cursor;
 
 impl Cursor {
-    /// `snapshot` skips `cursor_model_list` and reports the static fallback
-    /// table as pending; the account-details lookup stays deferred either way.
+    /// `snapshot` skips `cursor_model_list` and leaves models empty until the
+    /// background full pass; the account-details lookup stays deferred.
     /// It also skips the `--version` and `agent status` spawns — install is
     /// discovery alone, and auth reads `CURSOR_API_KEY` instead of asking the
     /// CLI (`authInfo` feeds `account` only; it survives `agent logout`).
@@ -75,20 +76,24 @@ impl Cursor {
             // scan itself costs seconds under load, so the pick the snapshot
             // pass remembered is tried before `cursor_candidates()` runs.
             let mut candidates: Option<Vec<PathBuf>> = None;
-            let shim_pick = super::detect::remembered_bin("cursor")
-                .and_then(|b| bundled_launch(&b).map(|l| (b, l)))
-                .or_else(|| {
-                    let discovered = cursor_candidates();
-                    let pick = super::detect::selected_bin("cursor", discovered.clone())
-                        .and_then(|b| bundled_launch(&b).map(|l| (b, l)))
-                        .or_else(|| {
-                            discovered
-                                .iter()
-                                .find_map(|c| bundled_launch(c).map(|l| (c.clone(), l)))
-                        });
-                    candidates = Some(discovered);
-                    pick
-                });
+            let shim_pick = if super::managed::installed("cursor").is_some() {
+                None
+            } else {
+                super::detect::remembered_bin("cursor")
+                    .and_then(|b| bundled_launch(&b).map(|l| (b, l)))
+                    .or_else(|| {
+                        let discovered = cursor_candidates();
+                        let pick = super::detect::selected_bin("cursor", discovered.clone())
+                            .and_then(|b| bundled_launch(&b).map(|l| (b, l)))
+                            .or_else(|| {
+                                discovered
+                                    .iter()
+                                    .find_map(|c| bundled_launch(c).map(|l| (c.clone(), l)))
+                            });
+                        candidates = Some(discovered);
+                        pick
+                    })
+            };
             let (selected, probes) = match shim_pick {
                 Some((bin, launch)) => {
                     super::detect::remember_selected("cursor", &bin);
@@ -113,9 +118,13 @@ impl Cursor {
             }
             spec = probes;
         }
-        let (status, models) = spec.unwrap_or((None, None));
+        let (status, models) = spec.unzip();
+        let models = models.flatten();
         if info.installed && !info.install_broken {
-            apply_auth(&mut info, status.as_ref());
+            apply_auth(&mut info, status.and_then(Result::ok));
+            if info.auth_state == HarnessAuthState::Unknown {
+                info.cursor_status_error = status.and_then(Result::err);
+            }
         }
 
         // A recorded `authInfo` email is deliberately not promoted to
@@ -123,12 +132,24 @@ impl Cursor {
         // `account` only.
         info.agent_ready = info.ready();
         if info.agent_ready {
-            info = info.with_models(models.unwrap_or_else(fallback_models));
+            if models.is_none() && !snapshot {
+                info.agent_note = Some(
+                    "Could not load Cursor models. Re-check this agent or update Cursor."
+                        .to_string(),
+                );
+            }
+            let (models, default) = models.unwrap_or_default();
+            info.configured_model =
+                read_json(native_store::cursor_home(NativeStore::Legacy).join("cli-config.json"))
+                    .as_ref()
+                    .and_then(cursor_configured_model)
+                    .or(default);
+            info = info.with_models(models);
         } else if info.install_broken {
             info.agent_note = Some(info.broken_note(CURSOR_REINSTALL));
         } else if info.installed {
             info.agent_note =
-                Some("Sign in with `agent login`, then re-check this harness.".to_string());
+                Some("Sign in with `agent login`, then re-check this agent.".to_string());
         } else {
             info.agent_note = Some(
                 "Install Cursor CLI with `curl https://cursor.com/install -fsS | bash`, then sign in with `agent login`."
@@ -153,6 +174,25 @@ impl Harness for Cursor {
         true
     }
 
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
+    async fn adopt(
+        &self,
+        _chat: &std::sync::Arc<crate::local::chat::ChatHost>,
+        adoption: super::Adoption,
+    ) -> Result<()> {
+        if adoption.resume_at.is_none() || adoption.state["per_turn"] != true {
+            return Err(anyhow!("Cursor child has no turn checkpoint"));
+        }
+        Ok(())
+    }
+
+    fn supports_compaction(&self) -> bool {
+        true
+    }
+
     async fn detect(&self) -> Option<HarnessInfo> {
         self.detect_at(false).await
     }
@@ -168,8 +208,9 @@ impl Harness for Cursor {
             .map_err(|error| TurnFailure::adapter(error, ctx.delivery_state()))
     }
 
-    async fn one_shot(&self, request: OneShot<'_>) -> Option<String> {
-        cursor_one_shot(&find_cursor()?, request).await
+    async fn run_one_shot(&self, request: OneShot<'_>) -> Result<String> {
+        let bin = find_cursor().ok_or_else(|| anyhow!("{} is not installed", self.name()))?;
+        cursor_one_shot(&bin, request).await
     }
 
     fn options(&self) -> HarnessOptions {
@@ -222,13 +263,8 @@ impl Harness for Cursor {
         Some(native_store::cursor_home(NativeStore::Legacy))
     }
 
-    fn skill_target(&self) -> Option<PathBuf> {
-        Some(
-            self.config_home()?
-                .join("skills")
-                .join("orx")
-                .join("SKILL.md"),
-        )
+    fn native_skill_roots(&self) -> Vec<PathBuf> {
+        vec![native_store::cursor_skills_dir()]
     }
 
     fn skill_shim(&self) -> Option<&'static str> {
@@ -240,28 +276,18 @@ impl Harness for Cursor {
     }
 }
 
-/// `cursor-agent` on PATH, then an `agent` binary that is actually Cursor, then
-/// the platform's installer drop locations, in preference order. `agent` is a
-/// generic name, so a hit is only accepted when the path (or the symlink it
-/// resolves to) names Cursor.
-fn cursor_candidates() -> Vec<PathBuf> {
-    let drop_dirs: Vec<PathBuf> = dirs::home_dir()
-        .map(|home| home.join(".local").join("bin"))
-        .into_iter()
-        .chain(
-            cfg!(windows)
-                .then(dirs::data_local_dir)
-                .flatten()
-                .map(|dir| dir.join("cursor-agent")),
-        )
-        .collect();
-    let mut cursor_agents: Vec<PathBuf> = find_on_path("cursor-agent").into_iter().collect();
-    let mut agents: Vec<PathBuf> = Vec::new();
-    for dir in drop_dirs {
-        cursor_agents.extend(find_in_dir(&dir, "cursor-agent"));
-        agents.extend(find_in_dir(&dir, "agent"));
-    }
-    agents.extend(find_on_path("agent"));
+/// Every `cursor-agent` install, then every `agent` that is actually Cursor, in
+/// preference order. `agent` is a generic name, so a hit is only accepted when
+/// the path (or the symlink it resolves to) names Cursor.
+pub(crate) fn cursor_candidates() -> Vec<PathBuf> {
+    let own = || {
+        cfg!(windows)
+            .then(crate::config::data_local_dir)
+            .flatten()
+            .map(|dir| dir.join("cursor-agent"))
+    };
+    let cursor_agents = installs("cursor-agent", own());
+    let agents = installs("agent", own());
     // `agent` is the installer's alias binary in the same directory — where a
     // `cursor-agent` sibling exists, probing both doubles the sweep.
     let canon = |dir: &Path| crate::paths::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -388,37 +414,36 @@ fn version_dir_key(name: &str) -> Option<(u64, u64)> {
 /// dominant probe cost) and `CURSOR_INVOKED_AS`.
 fn cursor_command(bin: &Path) -> Command {
     if let Some(launch) = bundled_launch(bin) {
-        let mut cmd = Command::new(launch.node);
+        let mut cmd = crate::process::tokio_command(launch.node);
         cmd.arg(launch.index);
         if let Some(name) = bin.file_name() {
             cmd.env("CURSOR_INVOKED_AS", name);
         }
-        if let Some(local) = dirs::data_local_dir() {
+        if let Some(local) = crate::config::data_local_dir() {
             cmd.env("NODE_COMPILE_CACHE", local.join("cursor-compile-cache"));
         }
         return cmd;
     }
-    Command::new(bin)
+    crate::process::tokio_command(bin)
 }
 
-/// The `status` payload's login verdict, in either shape the CLI reports.
-fn status_logged_in(status: Option<&Value>) -> Option<bool> {
-    status.and_then(|value| {
-        value
-            .get("isAuthenticated")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                value
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(|status| status.eq_ignore_ascii_case("authenticated"))
-            })
-    })
+/// Read only the login verdict, in either shape the CLI reports.
+async fn cursor_status(bin: &Path) -> Result<bool, CursorStatusError> {
+    let value = cursor_command_json(bin, &["status", "--format", "json"]).await?;
+    value
+        .get("isAuthenticated")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            value
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|status| status.eq_ignore_ascii_case("authenticated"))
+        })
+        .ok_or(CursorStatusError::MissingVerdict)
 }
 
-fn apply_auth(info: &mut HarnessInfo, status: Option<&Value>) {
+fn apply_auth(info: &mut HarnessInfo, logged_in: Option<bool>) {
     let api = api_key("CURSOR_API_KEY");
-    let logged_in = status_logged_in(status);
     if api.is_some() {
         info.authenticated = true;
         info.auth_state = HarnessAuthState::Ready;
@@ -439,10 +464,41 @@ fn apply_auth(info: &mut HarnessInfo, status: Option<&Value>) {
 }
 
 pub(crate) async fn account_details(bin: &Path) -> Option<Value> {
-    cursor_command_json(bin, &["about", "--format", "json"]).await
+    cursor_command_json(bin, &["about", "--format", "json"])
+        .await
+        .ok()
 }
 
-async fn cursor_command_json(bin: &Path, args: &[&str]) -> Option<Value> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorStatusError {
+    Timeout,
+    Process,
+    UnsuccessfulExit,
+    InvalidJson,
+    MissingVerdict,
+}
+
+impl CursorStatusError {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Timeout,
+        Self::Process,
+        Self::UnsuccessfulExit,
+        Self::InvalidJson,
+        Self::MissingVerdict,
+    ];
+
+    pub(crate) fn excerpt(self) -> &'static str {
+        match self {
+            Self::Timeout => "Cursor status probe timed out",
+            Self::Process => "Cursor status process could not run",
+            Self::UnsuccessfulExit => "Cursor status exited without a usable response",
+            Self::InvalidJson => "Cursor status did not return JSON",
+            Self::MissingVerdict => "Cursor status response had no login verdict",
+        }
+    }
+}
+
+async fn cursor_command_json(bin: &Path, args: &[&str]) -> Result<Value, CursorStatusError> {
     let mut cmd = cursor_command(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -452,9 +508,17 @@ async fn cursor_command_json(bin: &Path, args: &[&str]) -> Option<Value> {
     prepare_env(&mut cmd);
     cmd.env("NO_COLOR", "1");
     let out = super::detect::detect_spawn_output_timed(cmd, AUTH_STATUS_TIMEOUT)
-        .await?
-        .ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+        .await
+        .ok_or(CursorStatusError::Timeout)?
+        .map_err(|_| CursorStatusError::Process)?;
+    // A signed-out CLI may return a valid verdict and a nonzero status.
+    serde_json::from_slice(&out.stdout).map_err(|_| {
+        if out.status.success() {
+            CursorStatusError::InvalidJson
+        } else {
+            CursorStatusError::UnsuccessfulExit
+        }
+    })
 }
 
 /// The Full pass's probes on one binary. An API key already proves auth, so
@@ -462,14 +526,13 @@ async fn cursor_command_json(bin: &Path, args: &[&str]) -> Option<Value> {
 /// Without one, `status` is the auth oracle and `models` only runs on a
 /// logged-in verdict — racing it would spend a spawn the other harnesses'
 /// probes need the CPU for.
-async fn cursor_spec_probes(bin: PathBuf) -> (Option<Value>, Option<Vec<ModelInfo>>) {
-    let status_probe = || {
-        super::detect::timed_probe(
-            "cursor",
-            "status",
-            cursor_command_json(&bin, &["status", "--format", "json"]),
-        )
-    };
+async fn cursor_spec_probes(
+    bin: PathBuf,
+) -> (
+    Result<bool, CursorStatusError>,
+    Option<(Vec<ModelInfo>, Option<String>)>,
+) {
+    let status_probe = || super::detect::timed_probe("cursor", "status", cursor_status(&bin));
     if api_key("CURSOR_API_KEY").is_some() {
         let (status, models) = tokio::join!(
             status_probe(),
@@ -478,7 +541,7 @@ async fn cursor_spec_probes(bin: PathBuf) -> (Option<Value>, Option<Vec<ModelInf
         return (status, models);
     }
     let status = status_probe().await;
-    let models = if status_logged_in(status.as_ref()) == Some(true) {
+    let models = if status == Ok(true) {
         super::detect::timed_probe("cursor", "models", cursor_model_list(bin.clone())).await
     } else {
         None
@@ -486,7 +549,67 @@ async fn cursor_spec_probes(bin: PathBuf) -> (Option<Value>, Option<Vec<ModelInf
     (status, models)
 }
 
-async fn cursor_model_list(bin: PathBuf) -> Option<Vec<ModelInfo>> {
+fn cursor_configured_model(config: &Value) -> Option<String> {
+    config["model"]["displayModelId"]
+        .as_str()
+        .filter(|model| super::concrete_model(model))
+        .or_else(|| {
+            config["model"]["modelId"]
+                .as_str()
+                .filter(|model| super::concrete_model(model))
+        })
+        .map(str::to_owned)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cursor_status_distinguishes_unusable_responses_from_signed_out() {
+    let path = std::env::temp_dir().join(format!("orx-cursor-status-{}", uuid::Uuid::new_v4()));
+    assert_eq!(cursor_status(&path).await, Err(CursorStatusError::Process));
+    let cases = [
+        (
+            "private account text",
+            0,
+            Err(CursorStatusError::InvalidJson),
+        ),
+        (
+            "private account text",
+            1,
+            Err(CursorStatusError::UnsuccessfulExit),
+        ),
+        (
+            r#"{"email":"someone@example.org"}"#,
+            0,
+            Err(CursorStatusError::MissingVerdict),
+        ),
+        (r#"{"isAuthenticated":false}"#, 1, Ok(false)),
+        (r#"{"status":"authenticated"}"#, 0, Ok(true)),
+    ];
+    for (stdout, exit, expected) in cases {
+        let script = format!("#!/bin/sh\nprintf '%s\\n' '{stdout}'\nexit {exit}\n");
+        orx_test_support::write_executable(&path, &script, 0o755).unwrap();
+        assert_eq!(cursor_status(&path).await, expected);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn selected_cursor_config_model_preserves_custom_and_auto_ids() {
+    for id in ["auto", "claude-opus-5-5-high", "custom-route"] {
+        assert_eq!(
+            cursor_configured_model(&serde_json::json!({"model":{"modelId":"provider-model","displayModelId":id,"displayName":"Selected"}}))
+                .as_deref(),
+            Some(id)
+        );
+    }
+    assert_eq!(
+        cursor_configured_model(&serde_json::json!({"model":{"modelId":"auto"}})).as_deref(),
+        Some("auto")
+    );
+    assert_eq!(cursor_configured_model(&serde_json::json!({})), None);
+}
+
+async fn cursor_model_list(bin: PathBuf) -> Option<(Vec<ModelInfo>, Option<String>)> {
     let mut cmd = cursor_command(&bin);
     cmd.args(["models"])
         .stdin(Stdio::null())
@@ -503,11 +626,14 @@ async fn cursor_model_list(bin: PathBuf) -> Option<Vec<ModelInfo>> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let parsed = parse_cursor_model_list(&text);
-    (!parsed.is_empty()).then_some(parsed)
-}
-
-fn fallback_models() -> Vec<ModelInfo> {
-    vec![ModelInfo::new("auto").with_label(Some("Auto"), None)]
+    let default = text.lines().find_map(|line| {
+        let (id, label) = line.trim().split_once(" - ")?;
+        (label.ends_with(" (current, default)")
+            || label.ends_with(" (current)")
+            || label.ends_with(" (default)"))
+        .then(|| id.to_string())
+    });
+    (!parsed.is_empty()).then_some((parsed, default))
 }
 
 // `agent models` lists `id - display name`, followed by a usage tip.
@@ -562,19 +688,19 @@ fn read_log_tail(path: &Path, max: usize) -> String {
     String::from_utf8_lossy(&data).into_owned()
 }
 
-fn cursor_exit_detail(status: std::process::ExitStatus, log: &Path) -> String {
+fn cursor_exit_detail(status: impl std::fmt::Debug, log: &Path) -> String {
     let tail = read_log_tail(log, 8 * 1024);
     cursor_cli_error(&tail).unwrap_or_else(|| {
         format!(
-            "Cursor ended without a result ({status}); see {}",
+            "Cursor ended without a result ({status:?}); see {}",
             log.display()
         )
     })
 }
 
-async fn cursor_one_shot(bin: &Path, request: OneShot<'_>) -> Option<String> {
+async fn cursor_one_shot(bin: &Path, request: OneShot<'_>) -> Result<String> {
     let message = format!("{}\n\n{}", request.system, request.prompt);
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::process::tokio_command(bin);
     cmd.args([
         "--print",
         "--output-format",
@@ -590,30 +716,36 @@ async fn cursor_one_shot(bin: &Path, request: OneShot<'_>) -> Option<String> {
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .current_dir(std::env::temp_dir());
     prepare_env(&mut cmd);
     let cursor_home =
         tokio::task::spawn_blocking(|| native_store::prepare_cursor(NativeStore::Isolated))
-            .await
-            .ok()?
-            .ok()?;
+            .await??;
     cmd.env("CURSOR_CONFIG_DIR", &cursor_home);
     cmd.env("CURSOR_DATA_DIR", &cursor_home);
     cmd.env("NO_COLOR", "1");
-    let out = tokio::time::timeout(request.timeout, async {
-        let mut child = cmd.spawn().ok()?;
-        send_prompt(&mut child, &message).await.ok()?;
-        child.wait_with_output().await.ok()
-    })
-    .await
-    .ok()??;
+    let deadline = tokio::time::Instant::now() + request.timeout;
+    let mut child = cmd.spawn()?;
+    tokio::time::timeout_at(deadline, send_prompt(&mut child, &message))
+        .await
+        .map_err(|_| anyhow!("timed out after {}s", request.timeout.as_secs()))??;
+    let out = crate::process::agent_output_by(child, deadline)
+        .await
+        .ok_or_else(|| anyhow!("timed out after {}s", request.timeout.as_secs()))??;
     if !out.status.success() {
-        return None;
+        let detail = cursor_cli_error(&String::from_utf8_lossy(&out.stderr));
+        return Err(match detail {
+            Some(detail) => anyhow!("{}", super::one_line(&detail, 300)),
+            None => super::one_shot_exit_error(out.status, &[&out.stdout]),
+        });
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
+    if text.is_empty() {
+        return Err(anyhow!("returned no reply"));
+    }
+    Ok(text)
 }
 
 async fn send_prompt(child: &mut tokio::process::Child, prompt: &str) -> Result<()> {
@@ -636,107 +768,147 @@ fn first_turn_prompt(text: &str) -> String {
 }
 
 async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
-    let bin = find_cursor().ok_or_else(|| {
-        anyhow!("cursor-agent not found on PATH — install Cursor CLI and run `agent login` first")
-    })?;
-    let project = ctx.project.clone();
-    let session_id = ctx.session_id.clone();
-    let skills_dir = Cursor.session_skills_dir();
-    let (repo, _playbook) =
-        tokio::task::spawn_blocking(move || ensure_playbook(&project, &session_id, skills_dir))
-            .await
-            .map_err(|e| anyhow!("playbook task failed: {e}"))??;
-
-    let native_session = match ctx.native_session_id.clone() {
-        Some(id) => tokio::task::spawn_blocking(move || native_store::cursor_session(&id))
-            .await
-            .map_err(|error| anyhow!("Cursor session lookup failed: {error}"))??,
-        None => None,
-    };
-    let native_store = native_session
-        .as_ref()
-        .map(|session| session.store)
-        .unwrap_or(NativeStore::Isolated);
-    let cursor_home =
-        tokio::task::spawn_blocking(move || native_store::prepare_cursor(native_store))
-            .await
-            .map_err(|error| anyhow!("Cursor config preparation failed: {error}"))??;
-
-    let resume = ctx
-        .native_session_id
-        .clone()
-        .filter(|_| native_session.is_some());
-    let mut prompt = ctx.text.clone();
-    if ctx.native_session_id.is_some() && resume.is_none() {
-        if let Some(recovery) = super::native_recovery_context(ctx, "Cursor") {
-            prompt = format!("{recovery}\n\n{prompt}");
-        }
-    }
-    if resume.is_none() {
-        prompt = first_turn_prompt(&prompt);
-    }
-
-    let mut cmd = Command::new(&bin);
-    cmd.args([
-        "--print",
-        "--output-format",
-        "stream-json",
-        "--stream-partial-output",
-        "--trust",
-        "--workspace",
-    ])
-    .arg(&repo);
-    if let Some(model) = ctx.model.as_deref().filter(|model| !model.is_empty()) {
-        cmd.args(["--model", model]);
-    }
-    if ctx.plan_mode || ctx.permission_mode == Some(PermissionMode::Plan) {
-        cmd.args(["--mode", "plan"]);
+    let (mut child, mut state, mut offset) = if let Some(resume) = &ctx.resume {
+        (
+            crate::keep::attach(&resume.keep_id).await?,
+            serde_json::from_value::<TurnState>(resume.state.clone())?,
+            resume.offset,
+        )
     } else {
-        match ctx.permission_mode.unwrap_or(PermissionMode::Auto) {
-            PermissionMode::Ask => {
-                cmd.args(["--mode", "ask"]);
-            }
-            PermissionMode::Bypass => {
-                cmd.args(["--force", "--sandbox", "disabled"]);
-            }
-            PermissionMode::Auto | PermissionMode::AcceptEdits | PermissionMode::Plan => {
-                cmd.arg("--force");
-            }
-        }
-    }
-    if let Some(native_id) = &resume {
-        cmd.args(["--resume", native_id]);
-    }
-    let log_name = format!("cursor-{}", uuid::Uuid::new_v4());
-    cmd.current_dir(&repo)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(harness_log(&log_name)?))
-        .kill_on_drop(true);
-    prepare_env(&mut cmd);
-    cmd.env("CURSOR_CONFIG_DIR", &cursor_home);
-    if native_store == NativeStore::Isolated {
-        cmd.env("CURSOR_DATA_DIR", &cursor_home);
-    }
-    cmd.env("NO_COLOR", "1");
-    set_chat_session_env(&mut cmd, &ctx.session_id, "cursor", ctx.host.up_port());
+        let bin = find_cursor().ok_or_else(|| {
+            anyhow!(
+                "cursor-agent not found on PATH — install Cursor CLI and run `agent login` first"
+            )
+        })?;
+        let project = ctx.project.clone();
+        let session_id = ctx.session_id.clone();
+        let skills_dir = Cursor.session_skills_dir();
+        let (repo, _playbook) =
+            tokio::task::spawn_blocking(move || ensure_playbook(&project, &session_id, skills_dir))
+                .await
+                .map_err(|e| anyhow!("playbook task failed: {e}"))??;
 
-    ctx.persist_delivery(DeliveryState::Unknown)?;
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            ctx.mark_delivery(DeliveryState::NotSent);
-            return Err(anyhow!("Could not spawn {}: {}", bin.display(), error));
+        let native_session = match ctx.native_session_id.clone() {
+            Some(id) => tokio::task::spawn_blocking(move || native_store::cursor_session(&id))
+                .await
+                .map_err(|error| anyhow!("Cursor session lookup failed: {error}"))??,
+            None => None,
+        };
+        let native_store = native_session
+            .as_ref()
+            .map(|session| session.store)
+            .unwrap_or(NativeStore::Isolated);
+        let cursor_home =
+            tokio::task::spawn_blocking(move || native_store::prepare_cursor(native_store))
+                .await
+                .map_err(|error| anyhow!("Cursor config preparation failed: {error}"))??;
+
+        let resume = ctx
+            .native_session_id
+            .clone()
+            .filter(|_| native_session.is_some());
+        let mut prompt = ctx.text.clone();
+        if ctx.native_session_id.is_some() && resume.is_none() {
+            if let Some(recovery) = super::native_recovery_context(ctx, "Cursor")? {
+                prompt = format!("{recovery}\n\n{prompt}");
+            }
         }
+        if resume.is_none() {
+            prompt = first_turn_prompt(&prompt);
+        }
+
+        let mut cmd = crate::process::tokio_command(&bin);
+        cmd.args([
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--stream-partial-output",
+            "--trust",
+            "--workspace",
+        ])
+        .arg(&repo);
+        if let Some(model) = ctx.model.as_deref().filter(|model| !model.is_empty()) {
+            cmd.args(["--model", model]);
+        }
+        if ctx.plan_mode || ctx.permission_mode == Some(PermissionMode::Plan) {
+            cmd.args(["--mode", "plan"]);
+        } else {
+            match ctx.permission_mode.unwrap_or(PermissionMode::Auto) {
+                PermissionMode::Ask => {
+                    cmd.args(["--mode", "ask"]);
+                }
+                PermissionMode::Bypass => {
+                    cmd.args(["--force", "--sandbox", "disabled"]);
+                }
+                PermissionMode::Auto | PermissionMode::AcceptEdits | PermissionMode::Plan => {
+                    cmd.arg("--force");
+                }
+            }
+        }
+        if let Some(native_id) = &resume {
+            cmd.args(["--resume", native_id]);
+        }
+        let log_name = format!("cursor-{}", uuid::Uuid::new_v4());
+        let log_path = crate::store::data_dir().join(format!("agent-{log_name}.log"));
+        cmd.current_dir(&repo);
+        prepare_env(&mut cmd);
+        cmd.env("CURSOR_CONFIG_DIR", &cursor_home);
+        if native_store == NativeStore::Isolated {
+            cmd.env("CURSOR_DATA_DIR", &cursor_home);
+        }
+        cmd.env("NO_COLOR", "1");
+        set_chat_session_env(&mut cmd, &ctx.session_id, "cursor", ctx.host.up_port())?;
+
+        ctx.persist_delivery(DeliveryState::Unknown)?;
+        let mut child = crate::keep::spawn(crate::keep::Keep {
+            command: cmd.as_std(),
+            io: crate::keep::Io::Pipes {
+                stderr: Some(log_path.clone()),
+            },
+            retain: crate::keep::LOSSLESS,
+            owner: crate::keep::Owner::Agent {
+                harness: "cursor".into(),
+                session_id: ctx.session_id.clone(),
+                state: serde_json::json!({"per_turn":true}),
+            }
+            .to_value(),
+        })
+        .await
+        .inspect_err(|_| {
+            ctx.mark_delivery(DeliveryState::NotSent);
+        })?;
+        let mut stdin = child
+            .take_stdin()
+            .ok_or_else(|| anyhow!("Cursor keeper has no stdin"))?;
+        stdin.write_all(prompt.as_bytes()).await?;
+        child.handle().close_stdin();
+        let state = TurnState {
+            log_path,
+            ..Default::default()
+        };
+        (child, state, 0)
     };
-    send_prompt(&mut child, &prompt).await?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    let mut lines = BufReader::new(stdout).lines();
-    let mut state = TurnState::default();
+    let keeper = child.handle();
+    let mut lines = child
+        .take_stdout()
+        .ok_or_else(|| anyhow!("Cursor keeper has no stdout"))?
+        .lines();
+    lines.skip_to(offset)?;
+    ctx.flush_at(&keeper, offset, &state)?;
 
     loop {
-        match tokio::time::timeout(TURN_WATCHDOG, lines.next_line()).await {
-            Ok(Ok(Some(line))) => {
+        let next = tokio::select! {
+            biased;
+            next = tokio::time::timeout(TURN_WATCHDOG, lines.next_line()) => next,
+            _ = keeper.wait() => break,
+            _ = ctx.flush_due() => {
+                ctx.flush_at(&keeper, offset, &state)?;
+                continue;
+            }
+        };
+        match next {
+            Ok(Ok(Some((line, end)))) => {
+                offset = end;
                 let Ok(event) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -745,7 +917,7 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
                 if let Some(sid) = state.native_session_id.as_deref() {
                     ctx.set_native_session_id(sid);
                 }
-                ctx.maybe_flush();
+                ctx.maybe_flush_at(&keeper, offset, &state);
                 if terminal {
                     break;
                 }
@@ -763,10 +935,10 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
         }
     }
 
-    let status = child.wait().await?;
-    let log_path = crate::store::data_dir().join(format!("agent-{log_name}.log"));
+    let status = keeper.wait().await;
+    let log_path = &state.log_path;
     if !state.saw_result {
-        return Err(anyhow!("{}", cursor_exit_detail(status, &log_path)));
+        return Err(anyhow!("{}", cursor_exit_detail(&status, log_path)));
     }
     if ctx.plan_mode {
         if let Some(card) = plan_card(&ctx.assistant.parts, &ctx.assistant.id, state.turn_errored) {
@@ -782,15 +954,41 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
             .find_map(|part| part.state.as_ref()?.error.clone())
             .unwrap_or_else(|| "Cursor reported a terminal turn error".into());
         ctx.mark_terminal_failure("cursor_terminal", message);
-    } else if status.success() {
+    } else if status.code == Some(0) {
         let _ = std::fs::remove_file(log_path);
     }
-    let _ = ctx.flush();
+    ctx.flush_at(&keeper, offset, &state)?;
     Ok(())
 }
 
-#[derive(Default)]
+/// A success ran the init model even without output or usage; an error without usage did not.
+fn result_usage(result: &Value, is_error: bool) -> Option<crate::store::TokenUsage> {
+    result
+        .get("usage")
+        .map(cursor_native_usage)
+        .or_else(|| (!is_error).then(crate::store::TokenUsage::default))
+}
+
+fn cursor_native_usage(usage: &Value) -> crate::store::TokenUsage {
+    let field = |key| usage.get(key).and_then(Value::as_u64);
+    crate::store::TokenUsage {
+        input_tokens: field("inputTokens")
+            .and_then(|input| input.checked_add(field("cacheReadTokens")?))
+            .and_then(|input| input.checked_add(field("cacheWriteTokens")?)),
+        output_tokens: field("outputTokens"),
+        cache_read_tokens: field("cacheReadTokens"),
+        cache_write_tokens: field("cacheWriteTokens"),
+        reasoning_tokens: None,
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct TurnState {
+    log_path: PathBuf,
+    /// Cursor's `system/init` model label (`Auto` included), announced before the request.
+    init_model: Option<String>,
+    /// The request produced output, so `init_model` names an execution.
+    executed: bool,
     native_session_id: Option<String>,
     text_part_id: Option<String>,
     reasoning_part_id: Option<String>,
@@ -805,7 +1003,26 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
     if let Some(sid) = event.get("session_id").and_then(Value::as_str) {
         state.native_session_id = Some(sid.to_string());
     }
-    match event.get("type").and_then(Value::as_str) {
+    let kind = event.get("type").and_then(Value::as_str);
+    // Output proves the init model ran even if no result (with usage) follows.
+    if !state.executed && matches!(kind, Some("assistant" | "thinking" | "tool_call")) {
+        state.executed = true;
+        ctx.record_native_usage(
+            &format!("cursor-result-{}", ctx.attempt_count_for_usage()),
+            state.init_model.as_deref(),
+            None,
+            crate::store::TokenUsage::default(),
+            None,
+        );
+    }
+    match kind {
+        Some("system") if event.get("subtype").and_then(Value::as_str) == Some("init") => {
+            state.init_model = event
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            false
+        }
         Some("thinking") => {
             if event.get("subtype").and_then(Value::as_str) == Some("delta") {
                 if let Some(text) = event.get("text").and_then(Value::as_str) {
@@ -858,6 +1075,15 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
                 || event.get("subtype").and_then(Value::as_str) == Some("error");
+            if let Some(usage) = result_usage(event, is_error) {
+                ctx.record_native_usage(
+                    &format!("cursor-result-{}", ctx.attempt_count_for_usage()),
+                    state.init_model.as_deref(),
+                    None,
+                    usage,
+                    None,
+                );
+            }
             if is_error {
                 state.turn_errored = true;
                 let detail = event
@@ -950,6 +1176,7 @@ fn apply_tool_call(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) {
                 prompt: None,
                 phase: None,
                 children: Vec::new(),
+                orx: None,
             });
         }
         "completed" => {
@@ -982,6 +1209,7 @@ fn apply_tool_call(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) {
                     prompt: None,
                     phase: None,
                     children: Vec::new(),
+                    orx: None,
                 });
             }
         }
@@ -1114,6 +1342,18 @@ fn plan_card(parts: &[WirePart], assistant_id: &str, errored: bool) -> Option<Wi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_usage_restores_inclusive_cached_input() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/cursor-usage.json")).unwrap();
+        let usage = super::cursor_native_usage(&fixture[0]["usage"]);
+        usage.validate().unwrap();
+        assert_eq!(usage.input_tokens, Some(14304));
+        assert_eq!(usage.output_tokens, Some(34));
+        assert_eq!(usage.total(), Some(14338));
+        assert_eq!(usage.reasoning_tokens, None);
+    }
+
     use super::*;
     use crate::local::chat::TurnCtx;
 
@@ -1131,9 +1371,9 @@ mod tests {
                 ),
             )
             .unwrap();
-            Command::new(launcher)
+            crate::process::tokio_command(launcher)
         } else {
-            Command::new("cat")
+            crate::process::tokio_command("cat")
         };
         let prompt = "First line\nSecond line: \"quoted\" & 100% é\n";
         let mut child = command
@@ -1155,11 +1395,11 @@ mod tests {
     #[tokio::test]
     async fn early_exit_keeps_the_child_status_instead_of_a_broken_pipe_error() {
         let mut command = if cfg!(windows) {
-            let mut command = Command::new("cmd.exe");
+            let mut command = crate::process::tokio_command("cmd.exe");
             command.args(["/C", "exit 23"]);
             command
         } else {
-            let mut command = Command::new("sh");
+            let mut command = crate::process::tokio_command("sh");
             command.args(["-c", "exit 23"]);
             command
         };
@@ -1247,6 +1487,58 @@ mod tests {
         );
         assert!(state.turn_errored);
         assert!(ctx.assistant.parts.iter().all(|part| part.phase.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kept_output_restores_partial_cursor_text_without_repeating_it() {
+        let mut command = crate::process::command("sh");
+        command.args(["-c", r#"printf '%s\n' '{"type":"assistant","timestamp_ms":1,"message":{"content":[{"type":"text","text":"Hel"}]}}'; read -r go; printf '%s\n' '{"type":"assistant","timestamp_ms":2,"message":{"content":[{"type":"text","text":"lo"}]}}' '{"type":"result","subtype":"success","result":"Hello"}'"#]);
+        let mut child = crate::keep::spawn(crate::keep::Keep {
+            command: &command,
+            io: crate::keep::Io::Pipes { stderr: None },
+            retain: crate::keep::LOSSLESS,
+            owner: Value::Null,
+        })
+        .await
+        .unwrap();
+        let keeper = child.handle();
+        let id = keeper.id().to_string();
+        let mut lines = child.take_stdout().unwrap().lines();
+        let (line, offset) = lines.next_line().await.unwrap().unwrap();
+        let mut ctx = TurnCtx::test_stub();
+        let mut state = TurnState::default();
+        apply_event(&mut ctx, &mut state, &serde_json::from_str(&line).unwrap());
+        let saved = serde_json::to_value(&state).unwrap();
+        keeper.ack(offset);
+        keeper.detach();
+        drop(lines);
+        drop(child);
+        let mut adopted = crate::keep::attach(&id).await.unwrap();
+        let mut state: TurnState = serde_json::from_value(saved).unwrap();
+        let mut lines = adopted.take_stdout().unwrap().lines();
+        lines.skip_to(offset).unwrap();
+        adopted
+            .take_stdin()
+            .unwrap()
+            .write_all(b"go\n")
+            .await
+            .unwrap();
+        assert_eq!(adopted.handle().wait().await.code, Some(0));
+        for _ in 0..2 {
+            let (line, _) = lines.next_line().await.unwrap().unwrap();
+            apply_event(&mut ctx, &mut state, &serde_json::from_str(&line).unwrap());
+        }
+        assert!(state.saw_result);
+        assert_eq!(
+            ctx.assistant
+                .parts
+                .iter()
+                .filter_map(|part| part.text.as_deref())
+                .collect::<String>(),
+            "Hello"
+        );
+        adopted.handle().stop(Duration::from_secs(2)).await.unwrap();
     }
 
     #[test]
@@ -1360,7 +1652,6 @@ mod tests {
         assert_eq!(models[2].id, "claude-opus-4-8[effort=high]");
         assert!(models.iter().all(|model| model.reasoning_levels.is_none()));
         assert!(parse_cursor_model_list("No models available for this account.").is_empty());
-        assert_eq!(fallback_models()[0].id, "auto");
     }
 
     #[test]
@@ -1494,6 +1785,8 @@ ActionRequiredError: Named models unavailable Free plans can only use Auto. Swit
                     note: None,
                     resume_mode: None,
                     annotations: Vec::new(),
+                    from: None,
+                    env: Vec::new(),
                 },
             )
             .await
@@ -1522,10 +1815,23 @@ ActionRequiredError: Named models unavailable Free plans can only use Auto. Swit
                     note: None,
                     resume_mode: None,
                     annotations: Vec::new(),
+                    from: None,
+                    env: Vec::new(),
                 },
             )
             .await
             .unwrap();
         assert!(matches!(reject, ResumeAction::Nothing));
+    }
+
+    #[test]
+    fn only_a_successful_or_measured_result_attests_the_init_model() {
+        let usage = serde_json::json!({"usage": {"inputTokens": 3, "outputTokens": 1}});
+        assert_eq!(
+            result_usage(&serde_json::json!({}), false),
+            Some(Default::default())
+        );
+        assert_eq!(result_usage(&serde_json::json!({}), true), None);
+        assert_eq!(result_usage(&usage, true).unwrap().output_tokens, Some(1));
     }
 }
