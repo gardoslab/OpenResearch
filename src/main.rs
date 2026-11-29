@@ -9,6 +9,7 @@
 //! error's `Display` to stderr and exits 1 — matching the TS
 //! `main().catch(err => { console.error(err.message); process.exit(1) })`.
 
+mod alphaxiv;
 mod browser;
 mod editors;
 // DTOs faithfully mirror every API wire field; not all are read by the CLI yet.
@@ -17,18 +18,23 @@ mod client;
 mod commands;
 mod compute;
 mod config;
+mod engine;
 mod error;
+mod file_lock;
 mod folder_picker;
 mod invocation;
 mod jobs;
+mod keep;
 // Local mode (`orx up`): builds out across stages; not all of it is wired yet.
 #[allow(dead_code)]
 mod local;
+mod net;
 mod notify;
 mod notify_events;
 mod output;
 mod paths;
 mod plane;
+mod process;
 mod remote;
 mod slack_api;
 mod slack_format;
@@ -84,6 +90,9 @@ enum Command {
     /// Remove the stored token.
     Logout,
 
+    /// Read your alphaXiv library.
+    Alphaxiv(AlphaXivArgs),
+
     /// List projects registered in the local orx store.
     Projects(ProjectsArgs),
 
@@ -93,20 +102,23 @@ enum Command {
     /// Operate on one local project.
     Project(ProjectArgs),
 
-    /// Delegate a task to a second agent session.
-    Agent(AgentArgs),
-
     /// List a project's runs.
     Runs(RunsArgs),
 
-    /// Read a run's terminal log (tail by default).
+    /// Show a run's compact log summary (path, size, and preview) by default.
     Logs(LogsArgs),
+
+    /// Print the command that opens a run's TensorBoard logs.
+    Tensorboard(TensorboardArgs),
+
+    /// Summarize the metrics runs logged to Trackio: local, a Hugging Face Space, or a server.
+    Metrics(MetricsArgs),
 
     /// Add an experiment node to a local `orx up` project.
     #[command(name = "create-experiment")]
     CreateExperiment(CreateExperimentArgs),
 
-    /// List the GPU compute catalog.
+    /// Configure compute backends, test connections, and browse offers.
     Compute(ComputeArgs),
 
     /// Spin up standalone compute in an organization (no experiment).
@@ -122,6 +134,10 @@ enum Command {
     /// Operate on one local experiment node.
     Exp(ExpArgs),
 
+    /// List the agents, accounts and model providers OpenResearch offers, name them, pin logos,
+    /// and add OpenAI-compatible endpoints. Runs from an OpenResearch chat.
+    Agents(AgentsArgs),
+
     /// Print CLI usage for agents, or fetch a skill doc.
     Skill(SkillArgs),
 
@@ -130,6 +146,9 @@ enum Command {
 
     /// Add reusable LaTeX templates to the local OpenResearch library.
     Templates(LibraryArgs),
+
+    /// Print the instructions every OpenResearch agent follows, or propose new ones from a chat.
+    Instructions(InstructionsArgs),
 
     /// Install the OpenResearch skill into local coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity).
     #[command(name = "install-skills")]
@@ -158,10 +177,6 @@ enum Command {
     /// `opencode serve`); the api tunnels to it on agent boxes.
     Serve(ServeArgs),
 
-    /// Supervise one local run: tail backend logs, persist status, and honor
-    /// local cancel intent. Spawned detached by `exp run`.
-    Supervise(SuperviseArgs),
-
     /// Start the local autoresearch dashboard on 127.0.0.1: embedded UI,
     /// JSON/SSE API over the local store, and the opencode agent proxy.
     Up(UpArgs),
@@ -173,18 +188,32 @@ enum Command {
     /// to its maintainers. Filed by the agent; see the `orx-feedback` skill.
     Feedback(FeedbackArgs),
 
+    /// Tell the status report orx keeps for the user that a result changed the plan. Runs from
+    /// an OpenResearch chat; orx writes the report itself.
+    Milestone(MilestoneArgs),
+
     /// Internal: the Claude plan-mode `PreToolUse` hook body. Reads the hook
     /// payload on stdin and prints an allow decision for read-only `orx`
     /// inspection; not a user command.
     #[command(name = "plan-gate", hide = true)]
     PlanGate,
 
-    /// Internal: the plan-mode permission bridge. A stdio MCP server Claude
-    /// Code spawns (`--mcp-config`) and consults (`--permission-prompt-tool`);
-    /// relays each permission request to the running `orx up`, which surfaces
-    /// an approval card and blocks until answered. Not a user command.
-    #[command(name = "mcp-gate", hide = true)]
-    McpGate,
+    #[command(name = "invocation-gate", hide = true)]
+    InvocationGate,
+
+    #[cfg(all(desktop_app, target_os = "linux"))]
+    #[command(name = "check-media", hide = true)]
+    CheckMedia,
+
+    /// Internal: orx's stdio MCP server, which every agent harness spawns:
+    /// Claude's permission bridge and the orchestration tools, relayed to the
+    /// running `orx up`. `mcp-gate`, its old name, stays for configs an older
+    /// `orx up` still writes. Not a user command.
+    #[command(name = "mcp", alias = "mcp-gate", hide = true)]
+    Mcp,
+
+    #[command(name = "alphaxiv-mcp", hide = true)]
+    AlphaxivMcp,
 
     #[command(name = "antigravity-gate", hide = true)]
     AntigravityGate,
@@ -211,6 +240,43 @@ pub struct LoginArgs {
     /// Override the API base URL (or set OPENRESEARCH_API_URL).
     #[arg(long = "api-url")]
     pub api_url: Option<String>,
+    /// The app's sign-in: skips the agent-skills offer.
+    #[arg(long, hide = true)]
+    pub non_interactive: bool,
+    /// Connect alphaXiv to an existing OpenResearch sign-in.
+    #[arg(long)]
+    pub alphaxiv: bool,
+    /// Approve the sign-in with a code on any device, instead of this computer's
+    /// browser. The default inside an SSH session.
+    #[arg(long)]
+    pub device: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AlphaXivArgs {
+    #[command(subcommand)]
+    command: AlphaXivCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum AlphaXivCommand {
+    /// List folders and papers.
+    Library {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the alphaXiv tools, or show one tool's arguments.
+    Tools {
+        /// A tool to describe.
+        name: Option<String>,
+    },
+    /// Call an alphaXiv tool.
+    Call {
+        /// The tool, from `orx alphaxiv tools`.
+        name: String,
+        /// Its arguments as a JSON object, or `-` to read them from stdin.
+        arguments: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -236,11 +302,18 @@ pub struct ProjectArgs {
 #[derive(Subcommand, Debug)]
 pub enum ProjectCommand {
     /// Show a local project's details and experiment tree.
-    View { project_id: String },
+    View {
+        /// Project id from `orx projects`; defaults to the chat's or the current folder's project.
+        project_id: Option<String>,
+        /// Include archived experiments in the listing.
+        #[arg(long)]
+        all: bool,
+    },
 
     /// Edit a local project's name or run command.
     Edit {
-        project_id: String,
+        /// Project id from `orx projects`; defaults to the chat's or the current folder's project.
+        project_id: Option<String>,
         /// Rename the project.
         #[arg(long)]
         name: Option<String>,
@@ -249,11 +322,65 @@ pub enum ProjectCommand {
         #[arg(long = "run-command")]
         run_command: Option<String>,
     },
+
+    /// Save a project as a .orx file a collaborator can open in OpenResearch,
+    /// or publish it as an openresearch.sh link with --publish.
+    /// Every chat is included unless narrowed with --chat or left out with --no-chats.
+    Share {
+        /// Project id from `orx projects`; defaults to the chat's or the current folder's project.
+        project_id: Option<String>,
+        /// File to write (default: ./<project>.orx).
+        #[arg(long, conflicts_with = "publish")]
+        out: Option<String>,
+        /// Upload the file to openresearch.sh and print a link anyone can open
+        /// (needs `orx login`). Publishing again updates the same link.
+        #[arg(long)]
+        publish: bool,
+        /// Include only this chat's transcript (repeatable).
+        #[arg(long = "chat")]
+        chats: Vec<String>,
+        /// Leave every chat out.
+        #[arg(long, conflicts_with = "chats")]
+        no_chats: bool,
+        /// Leave run logs out.
+        #[arg(long)]
+        no_logs: bool,
+        /// Leave the artifacts folder out.
+        #[arg(long)]
+        no_artifacts: bool,
+    },
+
+    /// From a chat: propose making it a project of its own. The user reviews
+    /// the name and folder in the chat; creating it moves the chat's committed
+    /// work there, and the chat continues in that project.
+    Create {
+        /// The project's name.
+        #[arg(long)]
+        name: String,
+        /// Folder for its code; it must be new or empty (default: ~/OpenResearch/<name>).
+        #[arg(long)]
+        path: Option<String>,
+    },
+
+    /// Delete a project's published openresearch.sh link and its file.
+    Unpublish {
+        /// Project id from `orx projects`; defaults to the chat's or the current folder's project.
+        project_id: Option<String>,
+    },
+
+    /// Open a shared .orx file, or an openresearch.sh/p/... link, as a new project.
+    Import {
+        file: String,
+        /// Folder to create the project in (default: ./<file or project name>).
+        #[arg(long)]
+        path: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
 pub struct RunsArgs {
-    pub project_id: String,
+    /// Project id from `orx projects`; defaults to the chat's or the current folder's project.
+    pub project_id: Option<String>,
     /// Filter to one experiment.
     #[arg(long)]
     pub experiment: Option<String>,
@@ -262,21 +389,35 @@ pub struct RunsArgs {
 #[derive(Args, Debug)]
 pub struct LogsArgs {
     pub run_id: String,
-    /// Read from the start instead of the tail.
+    #[arg(short, long, hide = true)]
+    pub follow: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct TensorboardArgs {
+    pub run_id: String,
+}
+
+#[derive(Args, Debug)]
+pub struct MetricsArgs {
+    /// One or more run ids; several print one after another for comparison.
+    #[arg(required = true)]
+    pub run_ids: Vec<String>,
+    /// Only metrics whose name contains this text (case-insensitive). Repeatable.
+    #[arg(long = "metric")]
+    pub metrics: Vec<String>,
+    /// Sampled points per metric, first and last included.
+    #[arg(long, default_value_t = 20)]
+    pub points: usize,
+    /// Print JSON instead of the text summary.
     #[arg(long)]
-    pub head: bool,
-    /// Max bytes to read.
-    #[arg(long)]
-    pub bytes: Option<String>,
-    /// Exact byte window `<start>:<end>`.
-    #[arg(long)]
-    pub range: Option<String>,
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct CreateExperimentArgs {
-    /// Local project id from `orx projects`.
-    pub project_id: String,
+    /// Project id from `orx projects`; defaults to the chat's or the current folder's project.
+    pub project_id: Option<String>,
     /// Experiment title (required).
     #[arg(long)]
     pub title: Option<String>,
@@ -298,19 +439,22 @@ pub struct CreateExperimentArgs {
 
 #[derive(Args, Debug)]
 pub struct ComputeArgs {
-    /// List CPU-only instance offers instead of the GPU catalog. CPU instances
-    /// suit GPU-less experiments (data prep, eval harnesses, CPU-bound papers).
-    #[arg(long)]
-    pub cpu: bool,
-    /// Filter to one GPU id (e.g. `H100_SXM`). Case-insensitive. GPU mode only.
-    #[arg(long)]
-    pub gpu: Option<String>,
-    /// Filter to a specific GPU count per instance. GPU mode only.
-    #[arg(long)]
-    pub count: Option<i64>,
-    /// Filter to one provider (e.g. `runpod`, `vast`, `lambda`). Case-insensitive. GPU mode only.
-    #[arg(long)]
-    pub provider: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<commands::compute::ComputeCommand>,
+    /// Machine-readable output.
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(flatten)]
+    pub catalog: commands::compute::CatalogArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct AgentsArgs {
+    #[command(subcommand)]
+    pub command: Option<commands::agents::AgentsCommand>,
+    /// Machine-readable output.
+    #[arg(long, global = true)]
+    pub json: bool,
 }
 
 /// `orx ssh connect <host>` — authenticate once, interactively, and leave the
@@ -387,25 +531,25 @@ pub struct InstanceCreateArgs {
     pub org_id: String,
     /// Provision a GPU instance with this GPU id, e.g. `H100_SXM` — the exact id
     /// from `orx compute`, not a family name like `H100`.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cpu")]
     pub gpu: Option<String>,
     /// GPUs per instance (with `--gpu`; default 1).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cpu")]
     pub count: Option<i64>,
     /// Disk in GB (with `--gpu`; default 100).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cpu")]
     pub disk: Option<i64>,
     /// Provider to provision from (with `--gpu`), e.g. runpod, vast, lambda.
     /// Omit to pick the cheapest matching offer across providers (like the
     /// dashboard). See `orx compute` for providers; validated server-side.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cpu")]
     pub provider: Option<String>,
     /// Provision a CPU-only instance with this flavor: cpu5c (compute), cpu5g
     /// (general), or cpu5m (memory-optimized). Mutually exclusive with `--gpu`.
     #[arg(long)]
     pub cpu: Option<String>,
     /// vCPUs for a CPU instance (with `--cpu`): 2, 8, or 32 (default 8).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "gpu")]
     pub vcpus: Option<i64>,
 }
 
@@ -422,37 +566,6 @@ pub struct InstanceDeleteArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct AgentArgs {
-    #[command(subcommand)]
-    pub command: AgentCommand,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum AgentCommand {
-    /// Hand a task to a helper agent running in its own top-level session.
-    Spawn {
-        /// What the helper agent should do. Write it as a self-contained brief:
-        /// the helper starts with an empty transcript and cannot see this chat.
-        task: Option<String>,
-        /// Read the task from stdin instead, for long multi-paragraph briefs.
-        #[arg(long)]
-        stdin: bool,
-        /// Name the session in the sidebar. Defaults to an auto-generated title.
-        #[arg(long)]
-        title: Option<String>,
-        /// Harness for the helper (defaults to this session's).
-        #[arg(long)]
-        harness: Option<String>,
-        /// Model for the helper (defaults to this session's).
-        #[arg(long)]
-        model: Option<String>,
-        /// Do not resume this chat when the helper finishes.
-        #[arg(long)]
-        no_wake: bool,
-    },
-}
-
-#[derive(Args, Debug)]
 pub struct ExpArgs {
     #[command(subcommand)]
     pub command: ExpCommand,
@@ -460,8 +573,66 @@ pub struct ExpArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ExpCommand {
+    /// Hide ancestors, the selected experiment, or descendants.
+    /// A later no-parent create starts a new baseline if all roots are archived.
+    #[command(group(clap::ArgGroup::new("archive_scope").required(true)))]
+    Archive {
+        exp_id: String,
+        /// Archive ancestors, excluding the selected experiment.
+        #[arg(long, group = "archive_scope")]
+        ancestors: bool,
+        /// Archive only the selected experiment.
+        #[arg(long, group = "archive_scope")]
+        only: bool,
+        /// Archive descendants, excluding the selected experiment.
+        #[arg(long, group = "archive_scope")]
+        descendants: bool,
+    },
+
+    /// Restore archived experiments using the same scopes.
+    #[command(group(clap::ArgGroup::new("unarchive_scope").required(true)))]
+    Unarchive {
+        exp_id: String,
+        /// Restore ancestors, excluding the selected experiment.
+        #[arg(long, group = "unarchive_scope")]
+        ancestors: bool,
+        /// Restore only the selected experiment.
+        #[arg(long, group = "unarchive_scope")]
+        only: bool,
+        /// Restore descendants, excluding the selected experiment.
+        #[arg(long, group = "unarchive_scope")]
+        descendants: bool,
+    },
+
+    /// Permanently delete an experiment with no child experiments or active runs, its runs, and
+    /// its orx/ branch (refused while any worktree has it checked out).
+    Delete { exp_id: String },
+
+    /// Re-parent an experiment and its subtree. Only the tree changes; git branches stay put.
+    #[command(group(clap::ArgGroup::new("move_target").required(true)))]
+    Move {
+        exp_id: String,
+        /// New parent experiment in the same project.
+        #[arg(long, group = "move_target")]
+        parent: Option<String>,
+        /// Make the experiment a new root (baseline).
+        #[arg(long, group = "move_target")]
+        baseline: bool,
+    },
+
     /// Show the experiment's status, run command, and latest run.
-    Status { exp_id: String },
+    Status {
+        exp_id: String,
+        /// Query live Slurm accounting in addition to locally stored status.
+        #[arg(long)]
+        scheduler: bool,
+        /// Inspect a particular run belonging to this experiment.
+        #[arg(long)]
+        run: Option<String>,
+        /// Print the run's stage, progress, signals, estimate and flags as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// View the experiment's description/notes, or overwrite it with `--set` / `--stdin`.
     Desc {
@@ -474,19 +645,67 @@ pub enum ExpCommand {
         stdin: bool,
     },
 
-    /// Launch a locally initialized experiment through an orx-supervised backend.
+    /// Launch a locally initialized experiment through the run engine.
     Run(Box<ExpRunArgs>),
 
-    /// Cancel the in-flight run.
-    Cancel { exp_id: String },
+    /// Cancel in-flight runs in an experiment, or one run with --run.
+    Cancel {
+        #[arg(required_unless_present = "run")]
+        exp_id: Option<String>,
+        /// Cancel only this run. With an experiment id, the run must belong to it.
+        #[arg(long)]
+        run: Option<String>,
+        /// Why the run is being stopped, kept on the run and shown with it.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 
-    /// Resume this agent after the experiment's latest run succeeds or fails.
+    /// Mark a stopped run as being repaired by this chat's agent, so it shows as Revising until
+    /// the experiment's next run starts or this turn ends.
+    Revise {
+        exp_id: String,
+        /// The stopped run the repair follows: the experiment's newest.
+        #[arg(long)]
+        run: String,
+    },
+
+    /// Settle a flag on a run: keep it going, stop it, or leave the choice to the user.
+    #[command(group(clap::ArgGroup::new("choice").required(true).args(["keep", "ask", "stop"])))]
+    Flag {
+        run: String,
+        /// The flag, as the wake or `orx exp status` names it.
+        #[arg(long = "flag")]
+        flag: String,
+        /// The run is fine: keep it going. The watcher's next look reads the reason.
+        #[arg(long)]
+        keep: bool,
+        /// Leave the choice to the user, who sees the flag with Stop run and Keep going.
+        #[arg(long)]
+        ask: bool,
+        /// Stop the run, as `orx exp cancel` does.
+        #[arg(long)]
+        stop: bool,
+        /// Why, kept with the choice and shown with the run.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Abandon a run whose outcome cannot be recovered; keep its cancel pending.
+    Abandon { run: String },
+
+    /// Send this chat the result of the experiment's latest run when it finishes.
     Wake { exp_id: String },
+
+    /// Set, read, inspect or check the view an experiment's runs are drawn with.
+    View {
+        #[command(subcommand)]
+        command: ViewCommand,
+    },
 
     /// Wait for a run to finish: one experiment (`<expId>`) or the next completion in a project (`--project`).
     Wait {
-        /// Experiment to watch; its latest run is polled until it reaches a
-        /// terminal state. Omit and pass `--project` to watch a whole project.
+        /// Experiment to watch until its latest run reaches a terminal state.
+        /// Omit and pass `--project` to watch a whole project.
         exp_id: Option<String>,
         /// Watch every run in this project and return on the FIRST one to
         /// complete (reach done/failed/cancelled) — a "slot freed" signal. Call
@@ -498,15 +717,75 @@ pub enum ExpCommand {
         /// Give up and exit non-zero after this many seconds (default 1800).
         #[arg(long)]
         timeout: Option<u64>,
-        /// Seconds between polls (default 5).
-        #[arg(long)]
+        /// Seconds between retries while the local database is busy (default 5).
+        #[arg(long, hide = true)]
         interval: Option<u64>,
     },
 }
 
-#[derive(Args, Debug)]
+#[derive(Subcommand, Debug)]
+pub enum ViewCommand {
+    /// Save the view this experiment's runs are drawn with, its patterns, its stage plan, or any
+    /// of them; experiments created under it later start with a copy.
+    #[command(group(clap::ArgGroup::new("view_input").multiple(false)))]
+    #[command(group(clap::ArgGroup::new("view_change").required(true).multiple(true).args(["file", "stdin", "pattern", "config"])))]
+    Set {
+        exp_id: String,
+        /// Read the view's markup from this file.
+        #[arg(long, group = "view_input")]
+        file: Option<std::path::PathBuf>,
+        /// Read the view's markup from standard input.
+        #[arg(long, group = "view_input")]
+        stdin: bool,
+        /// Read signals from the run's log with the JSON list of patterns in this file:
+        /// `[{"regex": "…", "phase": "…", "unit": "…", "row": "…"}]`. Its runs' logs are read again.
+        #[arg(long)]
+        pattern: Option<std::path::PathBuf>,
+        /// Read the experiment's config from this JSON file: the stages every run goes through,
+        /// `"plan": [{"phase": "…", "of": N, "unit": "…"}]`; the rules orx stops or asks by,
+        /// `"rules": [{"name": "…", "text": "…", "does": "stop|ask", "when": {…}}]`; what the
+        /// watcher is told, `"brief": {"question": "…", "healthy": "…", "noise": "…",
+        /// "worth_a_flag": "…"}`; and its gaps, `"watch": {"minGapS": 120, "maxGapS": 1800}`. An
+        /// empty value clears that key; a key left out keeps what is saved.
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+    },
+    /// Print the experiment's saved view, or the one orx draws when none is saved.
+    Get {
+        exp_id: String,
+        /// Print the markup, its tree and where it comes from as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Describe the run's current card from its collected data, including charts and missing signals.
+    Show {
+        /// Run id; omit when exactly one run is shown in this agent's chat.
+        run_id: Option<String>,
+    },
+    /// Check a view against what a run reported: the experiment's saved view, or the one in --file;
+    /// with patterns, saved or in --pattern, what each matches in the run's log now.
+    Check {
+        run_id: String,
+        /// Check this file's markup instead of the saved view.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Check this file's patterns instead of the saved ones.
+        #[arg(long)]
+        pattern: Option<std::path::PathBuf>,
+        /// Print what the run reported and what the view draws as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExpRunArgs {
     pub exp_id: String,
+    /// Estimate stage and total duration from the parent, and their cost on the chosen compute,
+    /// without launching a run.
+    #[arg(long)]
+    #[serde(skip)]
+    pub estimate: bool,
     /// Disk in GB for a `--backend openresearch` instance (default 100).
     #[arg(long)]
     pub disk: Option<i64>,
@@ -521,13 +800,14 @@ pub struct ExpRunArgs {
     /// (a batch job on your Slurm cluster, submitted via its login node),
     /// `sge` (a batch job on your Sun Grid Engine cluster, e.g. BU's SCC,
     /// submitted via its login node),
-    /// `ray` (a job on your Ray cluster, via the Ray Jobs API), `openresearch`
+    /// `ray` (a job on your Ray cluster, via the Ray Jobs API), `vercel` (a
+    /// CPU-only Vercel Sandbox microVM on your own Vercel project), `openresearch`
     /// (an ephemeral OpenResearch GPU/CPU box billed to your org; needs
     /// `orx login`), `tinker` (a local controller using remote Tinker model
     /// compute), or `local` (a detached process on this machine). k8s,
     /// ssh, slurm, sge, ray, openresearch, tinker, and local are local
-    /// experiments only. orx submits the job and a detached supervisor
-    /// records status and logs locally. Omitted on a local experiment: launches on
+    /// experiments only. The run engine in the OpenResearch server submits
+    /// the job and records its status and logs locally. Omitted on a local experiment: launches on
     /// the configured default compute target, if set.
     #[arg(long)]
     pub backend: Option<String>,
@@ -541,7 +821,9 @@ pub struct ExpRunArgs {
     /// configured default, 1 GPU). A value containing `=` is passed through
     /// verbatim as `-l` requests. With `--backend ray`: optional
     /// entrypoint resources (`cpu:2`, `gpu:1`, `gpu:1,mem:8GiB`; omit to reserve
-    /// nothing). With `--backend openresearch`: a GPU id from `orx compute`
+    /// nothing). With `--backend vercel`: optional vCPUs (cpu = 2, cpu-<n> or
+    /// <n>: 1 or an even number up to 32; 2 GB memory each; plans cap this at
+    /// 4 on Hobby, 8 on Pro, and 32 on Enterprise). With `--backend openresearch`: a GPU id from `orx compute`
     /// (h100_sxm, or h100_sxm:2 for two) or a CPU flavor (cpu5c/cpu5g/cpu5m, or
     /// cpu5c:32 for the vCPU tier). Not used by k8s (see --manifest) or ssh
     /// (see --host).
@@ -570,13 +852,17 @@ pub struct ExpRunArgs {
     pub manifest: Option<String>,
     /// Docker image for the job (with `--backend hf/modal`). Defaults to
     /// python:3.12 on CPU flavors, a CUDA pytorch image otherwise. With
+    /// `--backend vercel`, a Vercel Container Registry image (default
+    /// vercel/sandbox/python:3.14). With
     /// `--backend k8s`, set the image in the manifest instead.
     #[arg(long)]
     pub image: Option<String>,
-    /// Job timeout (with `--backend hf/modal/k8s/slurm/sge/openresearch`): 90s,
-    /// 30m, 4h, 1d. Default 4h (HF's own default is only 30 minutes). With
-    /// `--backend k8s` it becomes activeDeadlineSeconds unless the manifest
-    /// sets its own. With `--backend slurm` it becomes `#SBATCH --time=` and
+    /// Job timeout (with `--backend hf/modal/vercel/k8s/slurm/sge/openresearch`): 90s,
+    /// 30m, 4h, 1d. Default 4h (HF's own default is only 30 minutes; Vercel
+    /// defaults to 40m on Hobby so a 45-minute session still includes 5 minutes
+    /// to read logs and the exit status, and caps a session at 24h otherwise). With
+    /// `--backend k8s` it counts from the run's start, excluding the wait for a
+    /// node or image, unless the manifest sets activeDeadlineSeconds. With `--backend slurm` it becomes `#SBATCH --time=` and
     /// has no 4h default — unset falls back to the slurm settings, then the
     /// cluster's own limit. With `--backend sge` it becomes `#$ -l h_rt=` and
     /// falls back to the sge settings (12h by default). With
@@ -585,19 +871,119 @@ pub struct ExpRunArgs {
     /// Not supported with `--backend ray` (Ray Jobs have no time limit).
     #[arg(long)]
     pub timeout: Option<String>,
+    /// Cores for the job (with `--backend slurm`): `#SBATCH --cpus-per-task=`.
+    /// Omitted falls back to the slurm settings, then the partition default —
+    /// which on many clusters is a single core, whatever the GPU request.
+    #[arg(long)]
+    pub cpus: Option<u32>,
+    /// Host memory for the job (with `--backend slurm`): `#SBATCH --mem=`, in
+    /// Slurm's own syntax (64G, 4000M, or a bare number for megabytes).
+    /// Omitted falls back to the slurm settings, then the partition default,
+    /// which is usually `DefMemPerCPU` × the core count — so raising `--cpus`
+    /// raises memory with it.
+    #[arg(long)]
+    pub mem: Option<String>,
+    /// Slurm partition for this run; overrides the saved default. Accepts comma-separated names.
+    #[arg(long)]
+    pub partition: Option<String>,
+    /// Slurm quality of service for this run (`#SBATCH --qos=`); overrides the saved default.
+    #[arg(long)]
+    pub qos: Option<String>,
+    /// Slurm nodes to run on (`#SBATCH --nodelist=`), e.g. node[01-04].
+    #[arg(long)]
+    pub nodelist: Option<String>,
+    /// Slurm node features to require (`#SBATCH --constraint=`), e.g. a100&ib.
+    #[arg(long)]
+    pub constraint: Option<String>,
+    /// Slurm nodes to avoid (`#SBATCH --exclude=`), e.g. node07.
+    #[arg(long)]
+    pub exclude: Option<String>,
+    /// An extra `#SBATCH` line for this run, such as --sbatch-arg='--rsc g=1'; repeatable,
+    /// written after the saved ones. Options orx writes itself are refused.
+    #[arg(long = "sbatch-arg", value_name = "ARG", allow_hyphen_values = true)]
+    #[serde(default)]
+    pub sbatch_args: Vec<String>,
     /// Launch even when another run is already in flight for this experiment.
     #[arg(long)]
     pub force: bool,
     /// Internal attribution forwarded through the local orx up API.
     #[arg(skip)]
     pub chat_session_id: Option<String>,
+    #[arg(long, hide = true)]
+    pub invocation_context: Option<String>,
+    /// The native agent CLI whose shell ran `orx exp run`, read once in that process.
+    #[arg(skip)]
+    pub agent_origin: Option<String>,
+    /// Handled by `orx up` for a caller: launch evidence comes only from the request.
+    #[arg(skip)]
+    pub forwarded: bool,
+    #[arg(skip)]
+    pub telemetry_suppressed: bool,
+    /// The caller's compute settings, which must be the server's.
+    #[arg(skip)]
+    #[serde(default)]
+    pub caller_config_dir: Option<std::path::PathBuf>,
+    /// The caller's interpreter overrides (`ORX_MODAL_PYTHON`, …), which must be the server's.
+    #[arg(skip)]
+    #[serde(default)]
+    pub caller_python_overrides: std::collections::BTreeMap<String, String>,
+    /// What the caller's config dir sets for this backend; absent from an orx that sends only
+    /// the dir.
+    #[arg(skip)]
+    #[serde(default)]
+    pub caller_compute_settings: Option<crate::commands::up::LaunchSettings>,
+}
+
+/// Markers the native agent CLIs export to their shells; nested agents are `unknown`.
+/// Antigravity exports none.
+pub(crate) fn agent_origin() -> Option<String> {
+    let found: Vec<_> = [
+        ("CLAUDECODE", "claude-code"),
+        ("CODEX_THREAD_ID", "codex"),
+        ("OPENCODE", "opencode"),
+        ("CURSOR_AGENT", "cursor"),
+    ]
+    .into_iter()
+    .filter(|(key, _)| std::env::var(key).is_ok_and(|value| !value.is_empty()))
+    .map(|(_, harness)| harness.to_string())
+    .collect();
+    match found.len() {
+        0 => None,
+        1 => found.into_iter().next(),
+        _ => Some("unknown".into()),
+    }
 }
 
 impl ExpRunArgs {
-    pub fn launching_chat_session(&self) -> Option<String> {
-        self.chat_session_id
+    pub(crate) fn invocation_identity(
+        &self,
+    ) -> crate::error::Result<Option<crate::store::InvocationIdentity>> {
+        let context = self
+            .invocation_context
             .clone()
-            .or_else(crate::local::chat::launching_chat_session)
+            .or_else(|| (!self.forwarded).then(|| std::env::var("ORX_INVOCATION_CONTEXT").ok())?);
+        let identity: Option<crate::store::InvocationIdentity> = match context {
+            Some(json) => Some(serde_json::from_str(&json)?),
+            // Codex exports only its thread id to shells; that thread's running turn invoked us.
+            None if !self.forwarded && self.launching_chat_session().is_some() => {
+                std::env::var("CODEX_THREAD_ID")
+                    .ok()
+                    .and_then(|thread| crate::local::harness::codex::running_turn_identity(&thread))
+            }
+            None => None,
+        };
+        if let Some(identity) = &identity {
+            identity.validate()?;
+        }
+        Ok(identity)
+    }
+
+    pub fn launching_chat_session(&self) -> Option<String> {
+        self.chat_session_id.clone().or_else(|| {
+            (!self.forwarded)
+                .then(crate::local::chat::launching_chat_session)
+                .flatten()
+        })
     }
 }
 
@@ -609,21 +995,21 @@ pub struct ServeArgs {
 }
 
 #[derive(Args, Debug)]
-pub struct SuperviseArgs {
-    /// The run to supervise (must exist in the local store).
-    pub run_id: String,
-    /// Retire whatever supervisor is watching this run and start a fresh one,
-    /// re-mirroring its log from the start. The manual fallback for a
-    /// supervisor that is alive but no longer making progress.
-    #[arg(long)]
-    pub restart: bool,
-}
-
-#[derive(Args, Debug)]
 pub struct UpArgs {
-    /// Port to bind on 127.0.0.1. With `--remote`, the local presentation port.
+    /// Port to listen on. With `--remote`, the local presentation port.
     #[arg(long, default_value_t = 4791)]
     pub port: u16,
+    /// Address to listen on: `127.0.0.1`, or `0.0.0.0` to also serve devices on
+    /// your private network. The dashboard has no login, so anyone who can
+    /// reach it controls your agents and terminals; only do this on a network
+    /// you trust. Public peers, public addresses and hostnames stay refused.
+    #[arg(
+        long,
+        default_value = "127.0.0.1",
+        value_name = "ADDR",
+        conflicts_with_all = ["remote", "remote_host"]
+    )]
+    pub host: std::net::IpAddr,
     /// Run `orx up` on a remote box over SSH and forward it here. The value is
     /// an `~/.ssh/config` host alias, or `user@host` (append `:PORT` for a
     /// non-standard SSH port, e.g. `root@1.2.3.4:38455`). Only user@host + port
@@ -635,6 +1021,9 @@ pub struct UpArgs {
     /// Don't open the dashboard in the browser on startup.
     #[arg(long)]
     pub no_browser: bool,
+    /// Keep the engine running without opening a window.
+    #[arg(long, hide = true)]
+    pub headless: bool,
     /// Don't spawn the opencode agent on startup (for tests).
     #[arg(long)]
     pub no_agent: bool,
@@ -644,6 +1033,11 @@ pub struct UpArgs {
     /// Internal persistent dashboard/agent-host mode.
     #[arg(long, hide = true)]
     pub remote_host: bool,
+    /// Serve the desktop window that started this, which only restarts when asked: its
+    /// stdin is the window's lease, and end of input means the window is gone. A contract
+    /// with every window shipped (src/commands/app/FROZEN.md).
+    #[arg(long, hide = true, conflicts_with_all = ["remote", "remote_host", "headless"])]
+    pub app_window: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -654,6 +1048,10 @@ pub struct RemoteHostArgs {
 
 #[derive(Clone, Subcommand, Debug)]
 pub enum RemoteHostCommand {
+    Restart {
+        #[arg(long)]
+        expected_instance: String,
+    },
     Ensure {
         #[arg(long)]
         expected_instance: Option<String>,
@@ -681,6 +1079,20 @@ pub struct LibraryArgs {
 pub enum LibraryCommand {
     /// Save a file or ZIP across projects; replaces an existing entry of the same name.
     Add { path: std::path::PathBuf },
+}
+
+#[derive(Args, Debug)]
+pub struct InstructionsArgs {
+    #[command(subcommand)]
+    pub command: Option<InstructionsCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum InstructionsCommand {
+    /// Print them (the default).
+    Show,
+    /// Ask the user, on a card in this chat, to replace them with the file at <PATH>.
+    Propose { path: std::path::PathBuf },
 }
 
 #[derive(Args, Debug)]
@@ -721,15 +1133,22 @@ pub struct FeedbackArgs {
     /// One line, at most 200 characters.
     #[arg(long)]
     pub summary: String,
-    /// What happened and what was expected, the steps in words, the gist of
-    /// any error, and any workaround; at most 4000 characters. Never include
-    /// research details, paths, or names.
+    /// For bugs, include as much detail as possible: non-sensitive input,
+    /// command and flags, error, expected and actual behavior, environment,
+    /// and workaround; at most 4000 characters. Omit sensitive information.
     #[arg(long)]
     pub details: String,
-    /// The user's own words, rephrased to strip research details; at most 1000
+    /// The user's own words, rephrased to strip sensitive details; at most 1000
     /// characters.
     #[arg(long)]
     pub quote: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct MilestoneArgs {
+    /// What changed, in at most 500 characters, such as "-0.3 BLEU against the baseline".
+    #[arg(allow_hyphen_values = true)]
+    pub note: String,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -791,7 +1210,8 @@ pub enum DiscoverCommand {
     Keyword(DiscoverySearchArgs),
     /// alphaXiv semantic title/abstract retrieval with similarity/popularity reranking.
     Embedding(DiscoverySearchArgs),
-    /// OpenAlex scholarly-graph search across disciplines.
+    /// OpenAlex scholarly-graph search across disciplines. Set OPENALEX_API_KEY (free:
+    /// help.openalex.org/api/authentication) for a daily budget of its own.
     Openalex(DiscoverySearchArgs),
     /// bioRxiv preprint search through OpenAlex's bioRxiv source index.
     Biorxiv(DiscoverySearchArgs),
@@ -840,6 +1260,9 @@ impl DiscoveryPriority {
 
 #[derive(Args, Debug)]
 pub struct VersionArgs {
+    /// Print the desktop build identity.
+    #[arg(long, hide = true, conflicts_with_all = ["check", "json", "build_channel", "dashboard_protocol"])]
+    pub build_id: bool,
     /// Print the embedded telemetry build channel.
     #[arg(long, hide = true, conflicts_with_all = ["check", "json"])]
     pub build_channel: bool,
@@ -907,18 +1330,75 @@ pub struct PaperArgs {
     pub full: bool,
 }
 
-// The default multi-thread runtime is load-bearing for macOS app mode: it blocks
-// the main thread in the AppKit run loop while the dashboard server runs on
-// worker threads. A `current_thread` flavor would deadlock. See commands::app.
+fn main() {
+    // Before any thread starts: a keeper forks to leave this process tree.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("keep")) {
+        let status = match (args.next(), args.next()) {
+            (Some(dir), None) => orx_keep::run(std::path::Path::new(&dir)).map_or(1, |()| 0),
+            _ => {
+                eprintln!("usage: orx keep KEEPER_DIR");
+                2
+            }
+        };
+        std::process::exit(status);
+    }
+    if let Err(error) = commands::remote_host::prepare_readiness_pipe() {
+        eprintln!("Could not prepare server readiness: {error}");
+        std::process::exit(1);
+    }
+    run_cli();
+    commands::up::flush_stderr();
+}
+
+// Desktop app mode blocks the main thread while the dashboard runs on worker threads.
 #[tokio::main]
-async fn main() {
+async fn run_cli() {
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if std::env::args().nth(1).as_deref() == Some("--dev-desktop") {
+        let port = std::env::args()
+            .nth(2)
+            .and_then(|arg| arg.parse::<u16>().ok());
+        if let Some(port) = port.filter(|port| *port != 0) {
+            commands::app::run_dev(port);
+        } else {
+            eprintln!("--dev-desktop requires a valid UI port");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::var_os("ORX_ENGINE_ASKPASS").is_some() {
+        if engine::transport::askpass::relay().await.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::var_os("ORX_SSH_ASKPASS_ENDPOINT").is_some() {
+        if jobs::ssh::service::askpass().await.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("ssh-service") {
+        let result = if std::env::args().nth(2).as_deref() == Some("stop") {
+            jobs::ssh::service::shutdown_idle().await
+        } else {
+            jobs::ssh::service::run().await
+        };
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     #[cfg(windows)]
     {
         install_panic_reporter();
         updates::remove_retired_exes();
     }
     // Double-clicked as the macOS .app? Enter GUI app mode (Dock icon, dashboard
-    // server, browser) instead of parsing CLI args. Also require an empty argv so
+    // server, window) instead of parsing CLI args. Also require an empty argv so
     // the bundled binary stays usable as a CLI (`…/MacOS/OpenResearch up`), since
     // the bundle itself launches it with no arguments. See commands::app.
     #[cfg(target_os = "macos")]
@@ -926,16 +1406,61 @@ async fn main() {
         // Shell hydration may change XDG_CONFIG_HOME; settle it before telemetry or the lifecycle lock.
         commands::app::hydrate_shell_env().await;
         telemetry::set_flag(false);
-        let _session = telemetry::TelemetrySession::start_app();
-        // AppKit owns process shutdown; the durable outbox covers termination before delivery.
+        commands::app::run().await;
+        return;
+    }
+    // Started by the Windows app's launcher, OpenResearch.exe, or the Linux
+    // AppImage's AppRun. See commands::app.
+    #[cfg(all(desktop_app, not(target_os = "macos")))]
+    if commands::app::launched_with_app_arg() {
+        telemetry::set_flag(std::env::var_os(commands::app::APP_NO_TELEMETRY_ENV).is_some());
         commands::app::run().await;
         return;
     }
 
-    let mut cli = Cli::parse();
-    // Double-clicked from Explorer: start the dashboard, as the macOS .app does.
+    let cli = Cli::try_parse().unwrap_or_else(|mut error| {
+        if error.kind() == clap::error::ErrorKind::InvalidSubcommand {
+            use clap::error::{ContextKind, ContextValue};
+            use clap::CommandFactory;
+
+            let root = Cli::command();
+            let mut command = &root;
+            let mut path = invocation::orx().to_owned();
+            for argument in std::env::args_os().skip(1) {
+                let Some(argument) = argument.to_str() else {
+                    break;
+                };
+                if argument.starts_with('-') {
+                    continue;
+                }
+                let Some(child) = command.find_subcommand(argument) else {
+                    break;
+                };
+                path.push(' ');
+                path.push_str(child.get_name());
+                command = child;
+            }
+            let commands = command
+                .get_subcommands()
+                .filter(|command| !command.is_hide_set())
+                .map(|command| command.get_name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hint = format!("Available commands: {commands}. Run `{path} --help` for usage.");
+            let mut hints = match error.remove(ContextKind::Suggested) {
+                Some(ContextValue::StyledStrs(hints)) => hints,
+                _ => Vec::new(),
+            };
+            hints.push(hint.into());
+            error.insert(ContextKind::Suggested, ContextValue::StyledStrs(hints));
+        }
+        error.exit()
+    });
+    // Double-clicked from Explorer: open the desktop app instead of a console session.
+    #[cfg(windows)]
     if cli.command.is_none() && owns_its_console() {
-        cli.command = Cli::parse_from(["orx", "up"]).command;
+        relaunch_as_app(cli.no_telemetry);
+        return;
     }
     let Some(command) = cli.command else {
         // Bare `orx`: print the command overview to stdout and exit 0.
@@ -943,6 +1468,17 @@ async fn main() {
         Cli::command().print_help().ok();
         return;
     };
+    #[cfg(all(desktop_app, target_os = "linux"))]
+    if matches!(command, Command::CheckMedia) {
+        if let Err(error) = commands::app::media::check() {
+            eprintln!("orx check-media: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if ends_with_its_stdout(&command) {
+        output::end_when_stdout_closes();
+    }
     // Outdated-version warning (skipped for the commands that manage updates
     // themselves). `start` prints the cached warning to stderr *now*,
     // before the command runs, so it shows even for commands that
@@ -952,6 +1488,10 @@ async fn main() {
     // `plan-gate` is a per-tool-call hook body (fires on every Bash call during
     // plan mode): it must stay fast and touch neither stdout nor the network, so
     // skip the update check and telemetry and run it directly.
+    if matches!(command, Command::InvocationGate) {
+        // Older Claude settings files still invoke this hook.
+        return;
+    }
     if matches!(command, Command::PlanGate) {
         // The hook fires on every Bash call during plan mode; it must NEVER
         // block the turn. Swallow any error to stderr and still exit 0 — a
@@ -962,20 +1502,27 @@ async fn main() {
         }
         return;
     }
-    // `mcp-gate` is Claude's stdio MCP child for the turn: stdout is the MCP
+    // `orx mcp` is the agent's stdio MCP child for the turn: stdout is the MCP
     // channel (nothing else may write to it) and startup must be instant or
     // Claude times the server out — skip the update check and telemetry.
     if matches!(command, Command::AntigravityGate) {
-        if let Err(error) = commands::mcp_gate::run_antigravity().await {
+        if let Err(error) = commands::mcp::run_antigravity().await {
             eprintln!("orx antigravity-gate: {error}");
             std::process::exit(1);
         }
         return;
     }
-    if matches!(command, Command::McpGate) {
-        if let Err(err) = commands::mcp_gate::run().await {
+    if matches!(command, Command::AlphaxivMcp) {
+        if let Err(error) = commands::alphaxiv_mcp::run().await {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if matches!(command, Command::Mcp) {
+        if let Err(err) = commands::mcp::run().await {
             // stderr only; a failed bridge degrades plan mode, never the CLI.
-            eprintln!("orx mcp-gate: {err}");
+            eprintln!("orx mcp: {err}");
             std::process::exit(1);
         }
         return;
@@ -1004,7 +1551,8 @@ async fn main() {
         command,
         Command::Version(_) | Command::Update(_) | Command::Delete(_) | Command::Feedback(_)
     ))
-    .then(updates::UpdateWarning::start);
+    // `orx up` updates from its own periodic pass, once it holds the backend lock that defers it.
+    .then(|| updates::UpdateWarning::start(!matches!(command, Command::Up(_))));
 
     // Anonymous usage analytics. Record the flag process-globally so command
     // modules can fire events without threading it through, then fire the
@@ -1014,6 +1562,10 @@ async fn main() {
     telemetry::set_flag(cli.no_telemetry);
     let session = telemetry::TelemetrySession::start(
         should_capture_command(&command).then(|| command_name(&command)),
+        match &command {
+            Command::Up(args) => Some(telemetry::UpLaunchMode::of(args)),
+            _ => None,
+        },
     );
 
     let result = dispatch(command).await;
@@ -1026,7 +1578,14 @@ async fn main() {
         // Match the TS: print only the message, exit 1.
         eprintln!("{}", err);
         show_error_dialog(&err.to_string());
-        std::process::exit(1);
+        // sysexits' EX_TEMPFAIL: the app's sign-in dialog says to try again in a moment.
+        let code = if err.is::<client::AlphaXivUnavailable>() {
+            75
+        } else {
+            1
+        };
+        commands::up::flush_stderr();
+        std::process::exit(code);
     }
 }
 
@@ -1041,9 +1600,35 @@ fn owns_its_console() -> bool {
     count == 1
 }
 
-#[cfg(not(windows))]
-fn owns_its_console() -> bool {
-    false
+/// Restarts as `orx app` in a console no one sees, as OpenResearch.exe does, so
+/// the console Explorer opened closes when this process exits.
+#[cfg(windows)]
+fn relaunch_as_app(no_telemetry: bool) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+    let started = std::env::current_exe().and_then(|exe| {
+        let mut app = crate::process::command(exe);
+        if no_telemetry {
+            app.env(commands::app::APP_NO_TELEMETRY_ENV, "1");
+        }
+        app.arg(commands::app::APP_ARG)
+            // Inherited handles would tie the app to Explorer's console.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    });
+    match started {
+        // Explorer let this process take the foreground; pass that to the app's window.
+        // SAFETY: a plain syscall on the child's process id.
+        Ok(child) => unsafe {
+            AllowSetForegroundWindow(child.id());
+        },
+        Err(error) => show_error_dialog(&format!("Could not start OpenResearch: {error}")),
+    }
 }
 
 /// A double-clicked exe's console closes with it, so repeat the error in a dialog.
@@ -1051,7 +1636,9 @@ fn owns_its_console() -> bool {
 fn show_error_dialog(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-    if !owns_its_console() {
+    // orx's own children (the updater, the window's server) also own a console no one sees.
+    let double_clicked = std::env::args_os().len() == 1 && owns_its_console();
+    if !double_clicked && !commands::app::launched_with_app_arg() {
         return;
     }
     let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
@@ -1072,7 +1659,7 @@ fn show_error_dialog(message: &str) {
     if !commands::app::launched_as_app_bundle() || std::env::args_os().len() != 1 {
         return;
     }
-    let _ = std::process::Command::new("osascript")
+    let _ = crate::process::command("osascript")
         .args([
             "-e",
             "on run argv\ndisplay alert \"OpenResearch could not start\" message (item 1 of argv) as critical\nend run",
@@ -1082,7 +1669,31 @@ fn show_error_dialog(message: &str) {
         .output();
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// A launcher-started AppImage has no terminal to read, so show the error with
+/// whichever desktop's dialog tool is installed, as the folder picker does.
+#[cfg(all(desktop_app, target_os = "linux"))]
+fn show_error_dialog(message: &str) {
+    if !commands::app::launched_with_app_arg() {
+        return;
+    }
+    eprintln!("OpenResearch: {message}");
+    for (program, args) in [
+        (
+            "zenity",
+            &["--error", "--no-markup", "--title=OpenResearch", "--text"][..],
+        ),
+        ("kdialog", &["--title", "OpenResearch", "--error"][..]),
+    ] {
+        let mut dialog = crate::process::command(program);
+        dialog.args(args).arg(message);
+        local::shell_env::restore_host_gui_env(&mut dialog);
+        if dialog.status().is_ok() {
+            return;
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", all(desktop_app, target_os = "linux"))))]
 fn show_error_dialog(_message: &str) {}
 
 /// Main thread only: a worker's panic has a running dashboard to report through.
@@ -1097,14 +1708,32 @@ fn install_panic_reporter() {
     }));
 }
 
+/// Servers, protocol children and per-call hooks outlive a closed stdout; every other
+/// command ends with it, as `orx runs | head` expects.
+fn ends_with_its_stdout(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Up(_)
+            | Command::Serve(_)
+            | Command::Mcp
+            | Command::AlphaxivMcp
+            | Command::AntigravityGate
+            | Command::RemoteHost(_)
+            | Command::PlanGate
+            | Command::InvocationGate
+    )
+}
+
 fn should_capture_command(command: &Command) -> bool {
     !matches!(
         command,
-        Command::Supervise(_)
-            | Command::Update(UpdateArgs {
-                background: true,
-                ..
-            })
+        Command::Update(UpdateArgs {
+            background: true,
+            ..
+        }) | Command::Up(UpArgs {
+            app_window: true,
+            ..
+        })
     )
 }
 
@@ -1112,23 +1741,29 @@ fn should_capture_command(command: &Command) -> bool {
 /// variant name so renames don't silently break analytics continuity.
 fn command_name(command: &Command) -> &'static str {
     match command {
+        #[cfg(all(desktop_app, target_os = "linux"))]
+        Command::CheckMedia => "check-media",
         Command::Login(_) => "login",
         Command::Logout => "logout",
+        Command::Alphaxiv(_) => "alphaxiv",
         Command::Projects(_) => "projects",
         Command::Orgs(_) => "orgs",
         Command::Project(_) => "project",
-        Command::Agent(_) => "agent",
         Command::Runs(_) => "runs",
         Command::Logs(_) => "logs",
+        Command::Tensorboard(_) => "tensorboard",
+        Command::Metrics(_) => "metrics",
         Command::CreateExperiment(_) => "create-experiment",
         Command::Compute(_) => "compute",
         Command::Instance(_) => "instance",
         Command::SshKey(_) => "ssh-key",
         Command::Ssh(_) => "ssh",
         Command::Exp(_) => "exp",
+        Command::Agents(_) => "agents",
         Command::Skill(_) => "skill",
         Command::Skills(_) => "skills",
         Command::Templates(_) => "templates",
+        Command::Instructions(_) => "instructions",
         Command::InstallSkills(_) => "install-skills",
         Command::Discover(_) => "discover",
         Command::Paper(_) => "paper",
@@ -1137,12 +1772,14 @@ fn command_name(command: &Command) -> &'static str {
         Command::InstallCli(_) => "install-cli",
         Command::Delete(_) => "delete",
         Command::Serve(_) => "serve",
-        Command::Supervise(_) => "supervise",
         Command::Up(_) => "up",
         Command::Telemetry(_) => "telemetry",
         Command::Feedback(_) => "feedback",
+        Command::Milestone(_) => "milestone",
         Command::PlanGate => "plan-gate",
-        Command::McpGate => "mcp-gate",
+        Command::InvocationGate => "invocation-gate",
+        Command::Mcp => "mcp",
+        Command::AlphaxivMcp => "alphaxiv-mcp",
         Command::AntigravityGate => "antigravity-gate",
         Command::PublishBranch(_) => "publish-branch",
         Command::RemoteHost(_) => "remote-host",
@@ -1163,12 +1800,20 @@ async fn dispatch(command: Command) -> error::Result<()> {
     match command {
         Command::Login(args) => commands::login::run(args).await,
         Command::Logout => commands::logout::run().await,
+        Command::Alphaxiv(args) => match args.command {
+            AlphaXivCommand::Library { json } => alphaxiv::print_library(json).await,
+            AlphaXivCommand::Tools { name } => commands::alphaxiv_mcp::print_tools(name).await,
+            AlphaXivCommand::Call { name, arguments } => {
+                commands::alphaxiv_mcp::call(&name, arguments).await
+            }
+        },
         Command::Projects(args) => commands::projects::run(args).await,
         Command::Orgs(args) => commands::orgs::run(args).await,
         Command::Project(args) => commands::project::run(args).await,
-        Command::Agent(args) => commands::agent::run(args).await,
         Command::Runs(args) => commands::runs::run(args).await,
         Command::Logs(args) => commands::logs::run(args).await,
+        Command::Tensorboard(args) => commands::tensorboard::run(args).await,
+        Command::Metrics(args) => commands::metrics::run(args).await,
         Command::CreateExperiment(args) => commands::create_experiment::run(args).await,
         Command::Compute(args) => commands::compute::run(args).await,
         Command::Instance(args) => commands::instance::run(args).await,
@@ -1178,9 +1823,11 @@ async fn dispatch(command: Command) -> error::Result<()> {
             SshKeyCommand::List => commands::ssh_key::list().await,
         },
         Command::Exp(args) => commands::exp::run(args).await,
+        Command::Agents(args) => commands::agents::run(args).await,
         Command::Skill(args) => commands::skill::run(args).await,
         Command::Skills(args) => commands::library::skills(args),
         Command::Templates(args) => commands::library::templates(args),
+        Command::Instructions(args) => commands::instructions::run(args).await,
         Command::InstallSkills(args) => commands::install_skills::run(args).await,
         Command::Discover(args) => commands::discover::run(args).await,
         Command::Paper(args) => commands::paper::run(args).await,
@@ -1189,17 +1836,26 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::InstallCli(args) => commands::install_cli::run(args).await,
         Command::Delete(args) => commands::delete::run(args).await,
         Command::Serve(args) => commands::serve::run(args).await,
-        Command::Supervise(args) => commands::supervise::run(args).await,
-        Command::Up(args) => match args.remote.clone() {
-            Some(host) => commands::up_remote::run(&host, args).await,
-            None => commands::up::run(args).await,
-        },
+        Command::Up(mut args) => {
+            if args.headless {
+                args.no_browser = true;
+            }
+            match args.remote.clone() {
+                Some(host) => commands::up_remote::run(&host, args).await,
+                None => commands::up::run(args).await,
+            }
+        }
         Command::Telemetry(args) => commands::telemetry::run(args).await,
         Command::Feedback(args) => commands::feedback::run(args).await,
+        Command::Milestone(args) => commands::milestone::run(args).await,
         // Handled before dispatch (fast path, no telemetry/update check).
         Command::PlanGate => commands::plan_gate::run().await,
-        Command::McpGate => commands::mcp_gate::run().await,
-        Command::AntigravityGate => commands::mcp_gate::run_antigravity().await,
+        Command::InvocationGate => unreachable!("handled before dispatch"),
+        Command::Mcp => commands::mcp::run().await,
+        Command::AntigravityGate => commands::mcp::run_antigravity().await,
+        #[cfg(all(desktop_app, target_os = "linux"))]
+        Command::CheckMedia => unreachable!("handled before dispatch"),
+        Command::AlphaxivMcp => unreachable!("handled before dispatch"),
         Command::PublishBranch(_) => unreachable!("handled before dispatch"),
         Command::RemoteHost(_) => unreachable!("handled before dispatch"),
     }
@@ -1210,7 +1866,10 @@ fn command_uses_lifecycle_lock(command: &Command) -> bool {
         command,
         Command::Login(_)
             | Command::Logout
+            | Command::Alphaxiv(_)
+            | Command::Agents(_)
             | Command::InstallSkills(_)
+            | Command::Instructions(_)
             | Command::Discover(_)
             | Command::Paper(_)
             | Command::Version(_)
@@ -1218,7 +1877,9 @@ fn command_uses_lifecycle_lock(command: &Command) -> bool {
             | Command::Telemetry(_)
             | Command::Feedback(_)
             | Command::PlanGate
-            | Command::McpGate
+            | Command::InvocationGate
+            | Command::AlphaxivMcp
+            | Command::Mcp
             | Command::AntigravityGate
             | Command::PublishBranch(_)
             | Command::RemoteHost(_)
@@ -1228,16 +1889,6 @@ fn command_uses_lifecycle_lock(command: &Command) -> bool {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
-
-    /// A double-clicked orx.exe reaches `up` through this parse; an argv clap
-    /// rejected would panic there instead of opening the dashboard.
-    #[test]
-    fn a_double_click_parses_as_a_local_up() {
-        assert!(matches!(
-            Cli::parse_from(["orx", "up"]).command,
-            Some(Command::Up(args)) if args.remote.is_none()
-        ));
-    }
 
     #[test]
     fn library_add_commands_are_distinct_from_reading_skill_docs() {
@@ -1255,12 +1906,6 @@ mod cli_tests {
 
     #[test]
     fn internal_commands_do_not_emit_command_telemetry() {
-        assert!(!should_capture_command(&Command::Supervise(
-            SuperviseArgs {
-                run_id: "run-1".into(),
-                restart: false,
-            }
-        )));
         assert!(!should_capture_command(&Command::Update(UpdateArgs {
             background: true,
             dry_run: false,
@@ -1337,36 +1982,6 @@ mod cli_tests {
                 "{flag}"
             );
         }
-    }
-
-    #[test]
-    fn research_state_commands_are_local_only() {
-        for command in [
-            "explore",
-            "experiments",
-            "env",
-            "search-logs",
-            "artifacts",
-            "artifact",
-            "wandb",
-            "query",
-            "chart",
-            "report",
-        ] {
-            let error = Cli::try_parse_from(["orx", command])
-                .expect_err("removed research command should not parse");
-            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
-        }
-
-        let error = Cli::try_parse_from(["orx", "exp", "cmd", "exp-1"])
-            .expect_err("per-experiment run command should not parse");
-        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
-
-        let error = Cli::try_parse_from(["orx", "projects", "--all"])
-            .expect_err("local projects have no archived state");
-        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
-
-        Cli::try_parse_from(["orx", "orgs", "--json"]).expect("orgs should parse");
     }
 
     #[test]

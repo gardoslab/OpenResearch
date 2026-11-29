@@ -20,7 +20,7 @@ export function CopyButton({
     });
   };
   return (
-    <IconButton size={size} title={title} aria-label={title} onClick={copy} {...props}>
+    <IconButton size={size} aria-label={title} onClick={copy} {...props}>
       {copied ? <Check size={12} /> : <Copy size={12} />}
     </IconButton>
   );

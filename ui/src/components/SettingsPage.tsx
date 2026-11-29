@@ -1,109 +1,117 @@
+import { localMachineSummary } from "../localMachine";
+import { useMachines } from "../machineSelection";
+import { useSignIn } from "./AccountChip";
+import { confirmOpenResearchSignOut } from "./confirmOpenResearchSignOut";
+import {
+  useContext,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { WorkspaceDomContext } from "../WorkspaceDom";
+import { useWorkspace } from "../workspace";
 import { cn } from "./ui/cn";
 import { ProjectInstructionsSection } from "./InstructionsSettings";
+import { type DialogContentProps } from "../dialog";
+import { DialogContent, DialogTitle } from "./ui";
+import { SkillsTab } from "./SkillsTab";
+import { confirmDeleteProject } from "./ProjectInfoCard";
+import { useFileManagerLabel } from "./useFileManagerLabel";
+import { mutUpdateProject } from "../queries/projects";
+import { ProjectIconButton } from "./ProjectIcon";
+import { formatAcpCommand } from "../acp";
 import { TARGET_LABELS } from "../computeTargets";
-import { HarnessSetupDialog } from "./HarnessSetupDialog";
-import {
-  setScopedQueryData,
-  workspaceScope,
-  isCurrentScope,
-  queryClient,
-} from "../queries/client";
+import { AcpAuthDialog } from "./AcpAuthDialog";
+import { accountErrorMessage, OpenResearchAccount } from "./OpenResearchAccount";
+import { OpenResearchSshKey } from "./OpenResearchSshKey";
+import { HarnessSetupDialog, useAgentSignIn } from "./HarnessSetupDialog";
+import { RefreshAgents, useAgentRefresh } from "./RefreshAgents";
+import { AcpHarnessDialog } from "./AcpHarnessDialog";
+import { AddAgentDialog, canConfigureHarness, ChoiceGrid, keyKind, OpenCodeSignInDialog, opencodeVersion, providerRank, providerTile, RECOMMENDED_TILES, sortHarnesses, TileMark, type AddedAgent } from "./AddAgentDialog";
+import { AgentIconButton, AgentIconTile, type Logo } from "./AgentIcon";
+import type { SetupAction } from "./harnessSetupState";
+import { OpenCodeKeyDialog } from "./OpenCodeKeyDialog";
+
 import { useMutation, useQuery, useQueries } from "@tanstack/react-query";
-
+import { useMutate } from "@clo/react-mutation";
 import {
-  getAutoContinueOnLimitQuery,
-  getHarnessesQuery,
-  getHarnessSetupCommandsQuery,
-  refreshHarnesses,
-  getK8sSettingsQuery,
-  getModalSettingsQuery,
-  getSshMasterStatusQuery,
-  getSshSettingsQuery,
-  getSlurmSettingsQuery,
-  getSgeSettingsQuery,
-  getRaySettingsQuery,
-  getOpenResearchSettingsQuery,
-  getLocalMachineQuery,
-  getComputeSettingsQuery,
-  getTinkerSettingsQuery,
-  getHfSettingsQuery,
-  getEnvVarsQuery,
-  getTelemetryQuery,
-  getSlackSettingsQuery,
-  getProjectSlackQuery,
-  getProjectDefaultsQuery,
-  getProjectGitStatusQuery,
-  getDataDirQuery,
+  mutApplyUpdate,
+  mutDeleteEnvVar,
+  mutDisableProjectGithub,
+  mutEnableProjectGithub,
+  mutInitializeProjectGit,
+  mutInstallCli,
+  mutRemoveAcpHarness,
+  mutRemoveLocalModel,
+  mutRetryEngineHost,
+  mutSaveAcpHarness,
+  mutSaveHfToken,
+  mutSaveHfNamespace,
+  mutSaveK8sSettings,
+  mutSaveModalToken,
+  mutSaveRaySettings,
+  mutSaveSlurmSettings,
+  mutSaveTinkerKey,
+  mutSaveVercelSetup,
+  mutSetAutoUpdate,
+  mutSetComputeDefault,
+  mutUpdateProjectSettings,
+  mutSetEnvVar,
+  mutSetGithubForNewProjects,
+  mutSetReleaseChannel,
+  mutSetTelemetry,
+  mutSetBugReports,
+  mutSignOutOpenResearch,
+  mutUpdateUiState,
 } from "../queries/settings";
+import { mutDeleteOverleafSession, mutDeleteOverleafToken, mutSaveOverleafSession, mutSaveOverleafToken } from "../queries/overleaf";
 
-import { getOverleafSettingsQuery } from "../queries/files";
-import { listRunsQuery } from "../queries/projects";
+import { worstPerAlias } from "../engineHosts";
+import { navigateKeyboardRow } from "../keyboardNavigation";
+import { runActive, runDisplay } from "../runDisplay";
+
 import {
   ArrowLeft,
   ArrowRight,
   ChevronDown,
-  Cpu,
   ExternalLink,
   Info,
+  Link2,
+  MessageSquare,
   Monitor,
   Moon,
   Plus,
   RefreshCw,
+  RotateCcw,
   Settings,
   SquareTerminal,
   Sun,
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+
 import {
   backendJobLabel,
-  deleteEnvVar,
-  deleteOverleafSession,
-  deleteOverleafToken,
-  fmtBytes,
   fmtDuration,
-  fmtNumber,
-  setComputeDefault,
-  setProjectDefaults,
-  setDefaultProjectLocation,
-  setTelemetry,
-  saveSlackWebhook,
-  deleteSlackWebhook,
-  setSlackEvents,
-  setSlackApp,
-  setProjectSlack,
-  slackPreflight,
-  sendSlackDigest,
-  saveOverleafSession,
-  saveOverleafToken,
-  disableProjectGithub,
-  enableProjectGithub,
-  initializeProjectGit,
-  saveHfToken,
-  saveTinkerKey,
-  saveModalToken,
-  saveK8sSettings,
-  saveRaySettings,
-  saveSlurmSettings,
-  saveSgeSettings,
-  setEnvVar,
-  validateDataDir,
-  moveDataDir,
+  type AcpDefinition,
   type DataDirSettings,
   type DataDirValidation,
-  rayPreflight,
-  runDisplayStatus,
   timeAgo,
+  type EngineHost,
   type ComputeSettings,
+  type ComputeDefault,
+  type ProjectSettingsEdit,
+  type ProjectSettings,
   type ComputeTargetId,
   type ComputeTargetSummary,
   type EnvVar,
-  type OverleafSettings,
+  type FoundProvider,
   type Project,
   type ProjectDefaultsSettings,
-  type ProjectGitStatus,
-  type TelemetrySettings,
   type SlackSettings,
   type SlackEvents,
   type SlackApp,
@@ -111,15 +119,20 @@ import {
   type ProjectSlack,
   type SlackPreflightResult,
   type SlackDigestReport,
+  type ProjectIcon,
+  type AgentIcon,
+  modelLabel,
+  tidyModelName,
   type Harness,
+  type HarnessModel,
   type HarnessSetupCommands,
-  type HarnessId,
   type HfSettings,
-  type TinkerSettings,
+  type LocalModelConnection,
+  type OpenCodeProvider,
   type K8sSettings,
-  type LocalMachine,
-  type ModalSettings,
+  type VercelPlan,
   type RayPreflight,
+  type TrackioPreflight,
   type RaySettings,
   type Run,
   type SgePreflight,
@@ -128,33 +141,42 @@ import {
   type SlurmSettings,
   type SshPreflight,
   type SshExecutionPreflight,
-  testSshExecution,
-  applyUpdate,
-  harnessModelLabel,
-  installCli,
-  setAutoContinueOnLimit as setAutoContinueOnLimitApi,
-  setAutoUpdate as setAutoUpdateApi,
   type InstallChannel,
   type InstalledCli,
+  AlphaXivNotConnectedError,
+  FieldErrors,
+  reasoningFor,
 } from "../api";
-import { onDataDirMove } from "../events";
-import { useRestartApp, useUpdateStatus } from "./UpdateBanner";
-import { useThemePreference, type ThemePreference } from "../theme";
+import { selectionHarness } from "../modelSelection";
+
+import { releaseNotesUrl, useRestartApp, useUpdateStatus } from "./UpdateBanner";
+import { bugReportsOffered } from "../bugReport";
+import { useRuntime } from "../RemoteRuntime";
+import { useColoredMarkdown, useThemePreference, type ThemePreference } from "../theme";
+import { useChatWidth, type ChatWidth } from "../chatWidth";
 import { m } from "../paraglide/messages.js";
-import { ltr } from "../i18n";
 import { setLocale, useLocale } from "../locale";
+import { autoDir, fmtBytes, fmtClock, fmtNumber, ltr } from "../i18n";
 import { getLocale, isLocale, type Locale } from "../paraglide/runtime.js";
 import { TokenForm } from "./GitTokenForm";
 import { renderNote } from "./agentNote";
+import { claudeProviderLabel } from "./claudeProvider";
 import { BackendBadge, BackendLogo } from "./BackendLogos";
 import { ProgressBar } from "./ProgressBar";
-import { OptionPicker } from "./ModelPicker";
-import { HarnessLogo } from "./HarnessLogo";
-import { LocalModelSetup } from "./LocalModelSetup";
+import { ModelPicker, OptionPicker } from "./ModelPicker";
+import { LIT_SOURCES, LitSourcesList, useProjectLitSources } from "./LitSourcesPicker";
+import { LIT_SOURCE_NAME } from "./LitSourceLogo";
+import { useDebouncedValue } from "./NewProjectForm";
+import { Popover } from "@base-ui/react/popover";
+import { DirectionProvider } from "@base-ui/react/direction-provider";
+import { endpointMark, foundProviderMark, FREE_MODELS_MARK, harnessMark, listedSignedOut, pickerAgents, providerMark } from "./pickerAgents";
+import { BrandMark, logoMark, ModelMark, modelLab } from "./HarnessLogo";
+import { agentModelLines, harnessKey, keptInstall, modelsAvailable } from "../modelSelection";
+import { ModelSettings } from "./ModelSettings";
 import { StatusBadge } from "./StatusBadge";
-import { OpenResearchSetupTerminal, SettingsCommandTerminal, SshConnectTerminal, SshTerminalTranscript } from "./SshConnectTerminal";
-import { SshExecutionSettings, SshDefaultHost } from "./SshExecutionSettings";
-import { SshConfigDialog } from "./SshConfigDialog";
+import { SettingsCommandTerminal, SshConnectTerminal, SshTerminalTranscript } from "./SshConnectTerminal";
+import { AddSshHost, SshExecutionSettings, SshDefaultHost } from "./SshExecutionSettings";
+import { showSshConfigDialog } from "./SshConfigDialog";
 import {
   Badge,
   Button,
@@ -164,9 +186,12 @@ import {
   IconButtonLink,
   Input,
   LoadingRow,
+  MenuItem,
+  SEGMENTED_CLASS_NAME,
   showAlert,
   Spinner,
   Switch,
+  Textarea,
   Tooltip,
   type BadgeVariant,
 } from "./ui";
@@ -180,10 +205,14 @@ const SETTINGS_CARD_CLASS_NAME = [
   "[&_>_.project-default-row:first-child]:pt-0 [&_>_.project-default-row:first-child]:border-t-0",
 ].join(" ");
 
+/** An agent row, its icon as far from the side as from the top. */
+const AGENT_ROW_CLASS_NAME = "flex min-h-15.5 items-center gap-3 rounded-lg px-3.75 py-2";
+const AGENT_CARD_CLASS_NAME = cn(SETTINGS_CARD_CLASS_NAME, "mb-3 p-0");
+
 const KV_CLASS_NAME = [
-  "kv grid grid-cols-[auto_1fr] items-baseline gap-y-[3px] gap-x-3.5 text-base",
+  "kv grid grid-cols-[auto_1fr] items-baseline gap-y-1 gap-x-3.5 text-base",
   "[&_.k]:text-sm [&_.k]:text-subtext [&_.v]:text-base [&_.v]:text-text",
-  "[&_.v]:break-all",
+  "[&_.v]:wrap-anywhere",
 ].join(" ");
 
 const COMPUTE_DETAILS_CLASS_NAME = [
@@ -202,13 +231,15 @@ const SETTINGS_NOTE_CLASS_NAME = [
   "text-accent-amber font-medium",
 ].join(" ");
 
+const SECTION_CLASS_NAME = "mt-5 mb-2 text-sm font-medium text-subtext";
+
 const FORM_CLASS_NAME = [
   "form font-sans text-sm text-text [&_.form-seg]:self-start [&_.form-seg]:mb-0.5",
   "[&_.form-seg_button]:py-[5px] [&_.form-seg_button]:px-3",
   "[&_.repo-hint]:font-normal [&_.repo-hint]:text-sm",
   "[&_.repo-hint]:text-muted [&_.repo-hint.ok]:text-accent-teal",
   "[&_.folder-picker-control]:flex [&_.folder-picker-control]:items-center",
-  "[&_.folder-picker-control]:gap-[9px] [&_.folder-picker-control]:w-full",
+  "[&_.folder-picker-control]:gap-2 [&_.folder-picker-control]:w-full",
   "[&_.folder-picker-control]:min-w-0 [&_.folder-picker-control]:py-2 [&_.folder-picker-control]:px-2.5",
   "[&_.folder-picker-control]:overflow-hidden [&_.folder-picker-control]:bg-background",
   "[&_.folder-picker-control]:border [&_.folder-picker-control]:border-border",
@@ -217,7 +248,7 @@ const FORM_CLASS_NAME = [
   "[&_.folder-picker-control]:transition-[border-color,box-shadow] [&_.folder-picker-control]:duration-120 [&_.folder-picker-control]:ease-standard",
   "[&_.folder-picker-control:hover:not(:disabled)]:border-muted",
   "[&_.folder-picker-control:hover:not(:disabled)]:shadow-control-subtle",
-  "[&_.folder-picker-control:focus-visible]:outline-2 [&_.folder-picker-control:focus-visible]:outline-solid [&_.folder-picker-control:focus-visible]:outline-text",
+  "[&_.folder-picker-control:focus-visible]:outline-2 [&_.folder-picker-control:focus-visible]:outline-solid [&_.folder-picker-control:focus-visible]:outline-focus",
   "[&_.folder-picker-control:focus-visible]:outline-offset-2 [&_.folder-picker-control_span]:flex-1",
   "[&_.folder-picker-control_span]:min-w-0 [&_.folder-picker-control_span]:overflow-hidden",
   "[&_.folder-picker-control_span]:text-ellipsis [&_.folder-picker-control_span]:whitespace-nowrap",
@@ -226,7 +257,7 @@ const FORM_CLASS_NAME = [
   "[&_.folder-picker-chevron]:text-muted",
   "[&_.folder-picker-control:hover:not(:disabled)_.folder-picker-chevron]:text-subtext",
   "[&_.folder-picker-hint]:text-subtext [&_.folder-picker-hint]:text-sm",
-  "[&_.folder-picker-hint]:font-normal [&_.folder-picker-hint]:leading-[1.4]",
+  "[&_.folder-picker-hint]:font-normal [&_.folder-picker-hint]:leading-snug",
   "[&_.project-location-field]:flex [&_.project-location-field]:flex-col",
   "[&_.project-location-field]:gap-2 [&_.project-location-label]:text-text",
   "[&_.project-location-label]:text-base",
@@ -241,11 +272,11 @@ const FORM_CLASS_NAME = [
   "[&_.paper-destination_code]:text-text [&_.paper-destination_code]:text-sm",
   "[&_.paper-destination_code]:font-normal",
   "[&_.paper-destination_code]:text-ellipsis [&_.paper-destination_code]:whitespace-nowrap",
-  "[&_.paper-destination_.btn]:flex-none [&_.project-path-notice]:py-[9px] [&_.project-path-notice]:px-[11px]",
+  "[&_.paper-destination_.btn]:flex-none [&_.project-path-notice]:py-2 [&_.project-path-notice]:px-3",
   "[&_.project-path-notice]:border [&_.project-path-notice]:border-border-variant",
   "[&_.project-path-notice]:rounded-sm [&_.project-path-notice]:bg-surface",
-  "[&_.project-path-notice]:text-base [&_.project-path-notice]:leading-relaxed [&_.project-path-notice]:text-text",
-  "[&_.project-path-notice]:leading-[1.4]",
+  "[&_.project-path-notice]:text-base [&_.project-path-notice]:text-text",
+  "[&_.project-path-notice]:leading-snug",
   "[&_.project-path-notice.error]:border-danger-notice-border",
   "[&_.paper-results]:flex [&_.paper-results]:flex-col",
   "[&_.paper-results]:border [&_.paper-results]:border-border [&_.paper-results]:rounded-md",
@@ -280,24 +311,9 @@ const FORM_CLASS_NAME = [
 ].join(" ");
 
 const PROJECT_DEFAULT_ROW_CLASS_NAME = [
-  "project-default-row flex items-center justify-between gap-6",
-  "pt-3.5 border-t border-t-border-variant [&_p]:mt-[3px] [&_p]:mx-0 [&_p]:mb-0",
+  "project-default-row flex items-center justify-between gap-6 [.project-default-row+&]:mt-3.5",
+  "pt-3.5 border-t border-t-border-variant [&_p]:mt-1 [&_p]:mx-0 [&_p]:mb-0",
   "[&_.project-default-title]:text-base [&_p]:text-sm [&_p]:leading-relaxed [&_p]:text-text",
-].join(" ");
-
-const GIT_SETTINGS_CARD_CLASS_NAME = [
-  "settings-card [&_>_.error]:text-accent-red [&_>_.error]:text-base",
-  "[&_>_.error]:whitespace-pre-wrap bg-background border border-border",
-  "rounded-lg mb-4 [&_h3]:mt-0 [&_h3]:mx-0 [&_h3]:mb-2.5 [&_h3]:text-base",
-  "[&_h3]:font-semibold [&_h3]:text-text [&_.settings-sub]:mb-3",
-  "[&_>_.project-default-row:first-child]:pt-0 [&_>_.project-default-row:first-child]:border-t-0",
-  "git-settings-card py-3.5 px-4 [&_h3]:mb-3",
-  "[&_.kv]:grid-cols-[132px_minmax(0,_1fr)] [&_.kv]:items-center [&_.kv]:gap-y-[9px] [&_.kv]:gap-x-4.5",
-  "[&_.kv_.k]:text-sm [&_.kv_.v]:flex [&_.kv_.v]:items-center",
-  "[&_.kv_.v]:flex-wrap [&_.kv_.v]:gap-[7px] [&_.kv_.v]:min-w-0 [&_.kv_.v]:font-sans",
-  "[&_.kv_.v]:text-base [&_.kv_.v]:break-normal",
-  "[@media((max-width:_640px))]:[&_.kv]:grid-cols-1",
-  "[@media((max-width:_640px))]:[&_.kv]:gap-[3px] [@media((max-width:_640px))]:[&_.kv_.v_+_.k]:mt-[7px]",
 ].join(" ");
 
 const GIT_CARD_ACTIONS_CLASS_NAME = [
@@ -380,8 +396,11 @@ function CommandRunTerminal({ run, onComplete, onClose }: {
 
 function harnessStatus(h: Harness): { cls: string; variant: BadgeVariant; label: string } {
   if (h.catalogPending) return { cls: "warn", variant: "warning", label: m.onboarding_checking() };
+  if (h.authCheckFailed) return { cls: "warn", variant: "warning", label: m.settings_page_unable_to_verify() };
+  if (h.id.startsWith("acp:") && h.authState === "needsLogin") return { cls: "warn", variant: "warning", label: m.acp_auth_setup_needed() };
+  if (h.id.startsWith("acp:") && h.authState === "ready") return { cls: "ok", variant: "success", label: h.authEnvKey ? m.onboarding_api_key() : m.settings_page_ready_to_use() };
   if (h.agentReady && !h.authenticated && h.authMethod !== "local") return { cls: "warn", variant: "warning", label: m.onboarding_not_signed_in() };
-  if (h.agentReady) return { cls: "ok", variant: "success", label: h.authMethod === "local" ? m.onboarding_ready() : m.settings_page_signed_in() };
+  if (h.agentReady) return { cls: "ok", variant: "success", label: h.authMethod === "thirdParty" || claudeProviderLabel(h) ? m.settings_page_ready_to_use() : h.authMethod === "local" ? m.onboarding_ready() : m.settings_page_signed_in() };
   // Not installed — the same blocker whether or not there's saved auth: the
   // CLI has to be installed before anything can run. Amber "action needed".
   if (!h.installed) return { cls: "warn", variant: "warning", label: m.settings_page_not_installed() };
@@ -396,15 +415,18 @@ function harnessStatus(h: Harness): { cls: string; variant: BadgeVariant; label:
 
 function AuthLabel({ h }: { h: Harness }) {
   if (h.id === "opencode" && h.agentReady && !h.authenticated && !h.authMethod) return <>{m.settings_free_models_no_sign_in()}</>;
+  const provider = claudeProviderLabel(h);
+  if (provider) return <>{provider}</>;
   if (!h.authMethod) return <>—</>;
   if (h.authMethod === "local") return <>{m.projects_local()}</>;
+  if (h.authMethod === "thirdParty") return <>{m.settings_providers()}</>;
   return <>{h.authMethod === "oauth" ? m.settings_oauth_login() : m.onboarding_api_key()}</>;
 }
 
 /** A note command that is one of the harness's setup commands runs through the
  * setup route, which owns install/login/update semantics (telemetry, OpenCode's
  * isolated store, verification); `shell` keeps the terminal open afterwards. */
-function harnessSetupPath(h: Harness, setup: HarnessSetupCommands | undefined, command: string) {
+export function harnessSetupPath(h: Harness, setup: HarnessSetupCommands | undefined, command: string) {
   if (!setup) return undefined;
   // Install notes quote the vendor one-liner (`curl … | bash`) while the shown
   // setup command fetches to a temp file first, so exact equality would drop the
@@ -416,163 +438,944 @@ function harnessSetupPath(h: Harness, setup: HarnessSetupCommands | undefined, c
   return `/api/harnesses/setup?${new URLSearchParams({ harness: h.id, action, shell: "true" })}`;
 }
 
-function HarnessesTab({ remote }: { remote: boolean }) {
-  const harnessesOptions = getHarnessesQuery();
-  const { data: harnesses = null } = useQuery(harnessesOptions);
-  const [active, setActive] = useState<HarnessId | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const { data: autoContinueOnLimit } = useQuery({
-    ...getAutoContinueOnLimitQuery(),
-    enabled: active === "claude-code",
-  });
-  const setAutoContinueOnLimitMutation = useMutation({
-    mutationFn: (enabled: boolean) => setAutoContinueOnLimitApi(enabled),
-  });
-  const setupRun = useCommandRun();
-  const [setupHarness, setSetupHarness] = useState<Harness | null>(null);
-  const setupCommands = useQuery(getHarnessSetupCommandsQuery());
+function AgentsTab({ remote, onOpenEnvVar }: { remote: boolean; onOpenEnvVar: (name: string) => void }) {
+  return (
+    <>
+      <AgentList remote={remote} onOpenEnvVar={onOpenEnvVar} />
+      <NestedDelegationRow />
+      <RunWatchingRow />
+      <AutoContinueOnLimitRow />
+      <AutoReviewerRow />
+      <ModelSettings heading={<h3 className={cn(SECTION_CLASS_NAME, "mt-8")}>{m.settings_models()}</h3>} />
+    </>
+  );
+}
 
-  const load = (refresh: boolean, retryRejected = false) => {
-    setRefreshing(true);
-    refreshHarnesses(refresh, retryRejected)
-      .catch(() => {})
-      .finally(() => setRefreshing(false));
+/**
+ * Settings → Agents' rows, one list led by OpenCode's free models: agents and accounts, then the providers OpenCode
+ * runs, whether OpenResearch keeps them or the user set them up in OpenCode. Each has a switch, and Remove where it can
+ * go. The onboarding also offers the recommended agents not set up yet.
+ */
+export function AgentList({ remote, onboarding, onOpenEnvVar }: {
+  remote: boolean;
+  /** Opens the Environment tab on a variable; none where that tab isn't reachable. */
+  onOpenEnvVar?: (name: string) => void;
+  onboarding?: {
+    /** The remote machine being set up, which warns before a Claude sign-in there. */
+    host?: string;
+    onAdded: (added: AddedAgent) => void;
+    /** OpenCode's own install, which the onboarding runs for the free models while OpenCode is missing. */
+    freeModels: FreeModelsInstall & { installing: boolean };
+  };
+}) {
+  const { id: elementId } = useContext(WorkspaceDomContext);
+
+  const workspace = useWorkspace();
+  const { showCustomDialog, showConfirmDialog } = workspace.dialogs;
+  const { getHarnessesQuery, getHarnessSetupCommandsQuery, getOpenCodeProvidersQuery, getLocalModelsQuery, getUiStateQuery, listAcpHarnessesQuery, refreshHarnesses, refreshHarness } = workspace.queries;
+  const { workspaceKey, queryClient, api } = workspace;
+
+  const harnessesOptions = getHarnessesQuery();
+  const { data: harnesses = null, error: harnessesError } = useQuery(harnessesOptions);
+  const refresh = useAgentRefresh();
+  const providersOptions = getOpenCodeProvidersQuery();
+  const providers = useQuery(providersOptions);
+  const endpointsOptions = getLocalModelsQuery();
+  const endpoints = useQuery(endpointsOptions);
+  const envVars = useQuery({ ...workspace.queries.getEnvVarsQuery(), enabled: Boolean(onOpenEnvVar) });
+  const [active, setActive] = useState<string | null>(null);
+  /** The row an open Add agent dialog set up, which lists once the dialog finishes. */
+  const [adding, setAdding] = useState<string | null>(null);
+  const setupRun = useCommandRun();
+  const signIn = useAgentSignIn();
+  const setupCommands = useQuery(getHarnessSetupCommandsQuery());
+  const definitions = useQuery(listAcpHarnessesQuery());
+  const presets = useQuery({ queryKey: workspaceKey("getAcpPresets"), queryFn: api.listAcpPresets });
+  const { data: uiState } = useQuery(getUiStateQuery());
+  const withAlert = async (action: () => Promise<unknown>) => {
+    try { await action(); }
+    catch (error) { showAlert(error instanceof Error ? error.message : String(error), "error"); }
   };
 
-  const orderedHarnesses = [...(harnesses ?? [])].sort(
-    (a, b) => Number(b.agentReady) - Number(a.agentReady),
+  const load = (retryRejected = false) => {
+    void refreshHarnesses(true, retryRejected).catch(() => {});
+  };
+
+  const orderedHarnesses = sortHarnesses(harnesses ?? []);
+  const opencode = orderedHarnesses.find((h) => h.id === "opencode");
+  const records = [...(providers.data ?? [])].sort((a, b) => providerRank(a) - providerRank(b));
+  // What was added here shows with whatever is wrong with it; an agent merely found on this computer shows only while
+  // it works, and Add agent sets up the rest. OpenCode stands behind its providers, showing only for a fault they hit.
+  const works = (h: Harness) => h.agentReady && !h.authCheckFailed;
+  // A server from before found providers names them only in OpenCode's account line and model ids.
+  const recorded = (id: string) => id === "opencode"
+    || records.some((record) => record.id === id || record.canonical === id)
+    || Boolean(endpoints.data?.some((connection) => connection.id === id));
+  const signIns = opencode && works(opencode) ? [...(opencode.account?.split(", ") ?? []), ...opencode.models.map((model) => model.id.split("/")[0])] : [];
+  const found: FoundProvider[] = !opencode?.installed ? []
+    : opencode.foundProviders ?? [...new Set(signIns)].filter((id) => id && !recorded(id)).map((id) => ({ id, sources: ["catalog"], removable: false }));
+  const kept = (h: Harness) => Boolean(h.profile || keptInstall(h) || definitions.data?.some((definition) => definition.id === h.id));
+  // An account, or an agent research ran on here, stays while signed out with a way to sign in again. One that never
+  // ran any shows once Add agent signs it in.
+  const signedIn = (h: Harness) => !(h.profile || keptInstall(h)) || h.authState !== "needsLogin" || listedSignedOut(h);
+  const rows = orderedHarnesses
+    .filter((h) => harnessKey(h) !== adding && signedIn(h))
+    .filter((h) => kept(h) || listedSignedOut(h)
+      || (h.id === "opencode" ? (records.length > 0 || found.length > 0) && (h.installBroken || h.needsConfigRepair || (!h.agentReady && !h.catalogPending)) : works(h)))
+    .filter((h, index, all) => h.profile || !h.setupUrl || all.findIndex((other) => other.setupUrl === h.setupUrl) === index);
+  const offersFreeModels = opencode?.installed && !opencode.installBroken;
+  const freeModels = opencode?.models.filter((model) => model.id.startsWith("opencode/")) ?? [];
+  /** Whether an OpenCode provider or endpoint lists: not while the Add agent dialog that set it up is open. */
+  const listed = (provider: string) => `opencode:${provider}` !== adding;
+  const empty = rows.length === 0 && !records.length && !endpoints.data?.length && !found.length && !offersFreeModels;
+
+  const openAcp = (definition?: AcpDefinition) => showCustomDialog({
+    component: AcpHarnessDialog,
+    props: {
+      customOnly: !definition,
+      definition,
+      onSaved: (id) => {
+        onboarding?.onAdded({ harness: id });
+        load(true);
+      },
+    },
+    onConfirm: (save) => save(),
+    onCancel: "close",
+  });
+  const openAuth = (harness: Harness) => showCustomDialog({
+    component: AcpAuthDialog,
+    props: { remote, harness },
+    onConfirm: () => {},
+    onCancel: "close",
+  });
+  const openSetup = (harness: Harness, options: { action?: SetupAction } = {}) => {
+    const commands = queryClient.getQueryData(getHarnessSetupCommandsQuery().queryKey)?.[harness.id];
+    if (remote || !commands) return;
+    showCustomDialog({
+      component: HarnessSetupDialog,
+      props: { harness, commands, onAuth: openAuth, ...options },
+      onConfirm: () => {},
+      onCancel: "close",
+    });
+  };
+  const openReplaceKey = (provider: OpenCodeProvider) => showCustomDialog({
+    component: OpenCodeKeyDialog,
+    props: { provider },
+    onConfirm: (save) => save(),
+    onCancel: "close",
+  });
+  const signInAgain = async (provider: OpenCodeProvider) => {
+    const start = async () => {
+      const method = (await api.getOpenCodeIntegrations()).find((item) => item.id === provider.id)?.methods.find((item) => item.type === "oauth");
+      if (!method) throw new Error(m.add_agent_oauth_unavailable({ name: provider.name }));
+      return api.startOpenCodeSignIn({ integration: provider.id, method: method.id, name: provider.name, ...(provider.icon ? { icon: provider.icon } : {}) });
+    };
+    await withAlert(async () => {
+      const first = await start();
+      showCustomDialog({
+        component: OpenCodeSignInDialog,
+        props: { name: provider.name, first, start },
+        onConfirm: () => { void refreshHarness("opencode").catch(() => {}); },
+        onCancel: "disable",
+      });
+    });
+  };
+  const confirmRemove = (name: string, action: () => Promise<unknown>, description = m.settings_remove_agent_description()) => showConfirmDialog({
+    title: m.settings_remove_agent_title({ name }),
+    description,
+    destructive: true,
+    confirmLabel: m.chat_panel_remove(),
+    onConfirm: async () => { await action(); },
+    onCancel: "close",
+  });
+  // Leaving goes only through its Cancel button, so a stray Escape or click loses no sign-in.
+  const openAdd = (tile?: string) => showCustomDialog({
+    component: AddAgentDialog,
+    props: { remote, host: onboarding?.host, tile, hideRecommended: Boolean(onboarding), onCustomAcp: () => openAcp(), onEditAcp: openAcp, onAdding: setAdding },
+    onConfirm: (added) => onboarding?.onAdded(added),
+    onCancel: "disable",
+  });
+  /** Saves, then waits for the list that shows it, so an edit never flickers back. */
+  const saver = (write: (changes: RecordChanges) => Promise<unknown>, queryKey: readonly unknown[]) => async (changes: RecordChanges) => {
+    await write(changes);
+    await queryClient.refetchQueries({ queryKey });
+  };
+
+  const hidden = uiState?.hiddenAgents ?? [];
+  // `opencode` turned off every provider found in OpenCode at once, before each had its own switch.
+  const legacyFound = hidden.includes("opencode") ? found.map((provider) => `opencode:${provider.id}`) : [];
+  const turnedOff = new Set([...hidden, ...legacyFound]);
+  /** Whether an agent besides the free models can start a chat, counting `turningOff` as off already. */
+  const othersOn = (turningOff?: string) => {
+    // By the switches as they stand, since the agents' own `off` trails a switch until they reload.
+    const agents = pickerAgents((harnesses ?? []).map((h) => ({ ...h, off: false, offProviders: [] })), records, endpoints.data ?? []);
+    return agents.some((agent) => agent.provider !== "opencode" && agent.key !== turningOff && !turnedOff.has(agent.key));
+  };
+  const switchAgent = (key: string, on: boolean) => {
+    if (!uiState) return;
+    const current = [...hidden.filter((id) => id !== "opencode" || !key.startsWith("opencode:")), ...(key.startsWith("opencode:") ? legacyFound : [])];
+    const hiddenAgents = on ? current.filter((id) => id !== key) : [...new Set([...current, key])];
+
+    // Something always runs a chat: turning off the last other agent turns the free models back on.
+    const freeModelsBack = !on && !othersOn(key) && !uiState.opencodeFreeModels;
+    // The agents say which are off, and the free models' list depends on their switch, so both reload.
+    const reload = freeModelsBack ? () => load() : () => void queryClient.invalidateQueries({ queryKey: getHarnessesQuery().queryKey });
+    mutUpdateUiState.runWithOptions(workspace, { hiddenAgents, ...(freeModelsBack ? { opencodeFreeModels: true } : {}) }, { onSuccessData: reload });
+  };
+  const freeModelsLocked = !othersOn();
+  /** A row's switch, once the switches have loaded. */
+  const agentSwitch = (key: string, name: string) => uiState && (
+    <Switch type="button" checked={!turnedOff.has(key)} aria-label={m.settings_agent_use({ name })} onClick={() => switchAgent(key, turnedOff.has(key))} />
   );
-  const h = orderedHarnesses.find((x) => x.id === active) ?? orderedHarnesses[0];
+
+  const expandable = !onboarding;
+  const rowProps = (id: string) => ({
+    expandable,
+    expanded: active === id,
+    controls: elementId(`agent-details-${id}`),
+    onToggle: () => setActive((current) => current === id ? null : id),
+  });
+  /** A name the same as the agent's own is no name of the user's, so it clears. */
+  const saveLabel = (key: string, ownName: string, queryKey: readonly unknown[], definition?: AcpDefinition) => saver(async ({ name, icon, logo }) => {
+    if (definition && name !== undefined) {
+      const { id, ...fields } = definition;
+      await mutSaveAcpHarness.runAsHeadlessPromise(workspace, { ...fields, name }, id, {});
+    }
+    const label = {
+      ...(name !== undefined && !definition ? { name: name === ownName ? null : name } : {}),
+      ...(icon ? { icon } : {}),
+      ...(logo !== undefined ? { logo } : {}),
+    };
+    if (Object.keys(label).length) await api.updateAgent(key, label);
+  }, queryKey);
+
+  const harnessRow = (h: Harness) => {
+    const commands = setupCommands.data?.[h.id];
+    const status = harnessStatus(h);
+    const signedOut = !h.catalogPending && (!h.agentReady || Boolean(h.authCheckFailed));
+    const available = modelsAvailable(agentModelLines(h.id, h.models).length);
+    const openSignIn = h.authState === "needsLogin" ? signIn(h) : undefined;
+    const signInButton = openSignIn && (
+      <Button size="small" onClick={openSignIn} aria-haspopup="dialog">{m.harness_setup_login()}</Button>
+    );
+    if (h.profile) {
+      const profile = h.profile;
+      const remove = () => confirmRemove(profile.name, () => api.removeAgentProfile(profile.id));
+      const account = [h.accountName ?? h.account, h.plan].filter(Boolean).join(" · ") || status.label;
+      return (
+        <RecordRow
+          key={profile.id}
+          {...rowProps(profile.id)}
+          {...harnessMark(h)}
+          name={profile.name}
+          detail={signedOut ? status.label : h.agentReady && h.models.length > 0 ? `${account} · ${available}` : account}
+          warn={signedOut}
+          off={turnedOff.has(profile.id)}
+          action={<>{signInButton}{agentSwitch(profile.id, profile.name)}</>}
+          logo={profile.logo}
+          onRemove={remove}
+          onSave={saver((changes) => api.updateAgent(profile.id, changes), harnessesOptions.queryKey)}
+        >
+          <div className={cn(KV_CLASS_NAME, "[&_.v]:text-sm")}>
+            {h.account && <><span className="k">{m.settings_page_account()}</span><span className="v">{h.account}</span></>}
+            {h.plan && <><span className="k">{m.settings_page_plan()}</span><span className="v">{h.plan}</span></>}
+            <span className="k">{m.settings_page_version()}</span>
+            <span className="v">{h.version ?? "—"}{h.managed && ` · ${m.settings_page_installed_by_openresearch()}`}</span>
+            <span className="k">{m.settings_page_agent_models()}</span>
+            <span className="v">{h.models.length > 0 ? <ModelCount harness={h.id} models={h.models} /> : h.agentReady ? m.settings_no_models() : m.settings_none()}</span>
+          </div>
+          <div className="mt-3 flex items-center gap-2">
+            <Button size="small" onClick={remove} aria-haspopup="dialog">{m.chat_panel_remove()}</Button>
+          </div>
+        </RecordRow>
+      );
+    }
+    const acp = definitions.data?.find((definition) => definition.id === h.id);
+    const action = !openSignIn && !h.agentReady && !h.catalogPending && !h.id.startsWith("acp:") && Boolean(canConfigureHarness(h, remote, commands));
+    const noModels = h.agentReady && !h.models.length;
+    const account = [h.accountName, h.plan].filter(Boolean).join(" · ") ||
+      (h.accountLoading
+        ? m.onboarding_loading_account()
+        : claudeProviderLabel(h) ||
+          (h.authMethod === "apiKey" ? m.onboarding_api_key() : h.authMethod === "local" ? m.projects_local() : status.label));
+    const detail = h.authCheckFailed || !h.agentReady
+        ? status.label
+        : noModels ? m.settings_no_models()
+        : `${account} · ${available}`;
+    const ownName = presets.data?.find((preset) => preset.setupUrl === h.setupUrl)?.name ?? h.name;
+    const name = h.label?.name ?? ownName;
+    // OpenCode's own row stands for a fault its providers hit; their rows carry the switches.
+    const switchable = h.id !== "opencode";
+    const replaceKey = h.id.startsWith("acp:") && Boolean(h.authEnvKey) && h.agentReady && !h.catalogPending;
+    const remove = acp ? () => confirmRemove(name, () => mutRemoveAcpHarness.runAsHeadlessPromise(workspace, acp.id, {}))
+      : keptInstall(h) ? () => confirmRemove(name, async () => { await api.removeHarnessInstall(h.id); await refreshHarness(h.id).catch(() => {}); })
+      : undefined;
+    return (
+      <RecordRow
+        key={h.id}
+        {...rowProps(h.id)}
+        {...harnessMark(h)}
+        name={name}
+        detail={detail}
+        off={switchable && turnedOff.has(h.id)}
+        warn={Boolean(h.authCheckFailed) || (!h.agentReady && !h.catalogPending) || noModels}
+        action={<>
+          {signInButton}
+          {action && (
+            <Button size="small" onClick={() => openSetup(h)} disabled={!commands} aria-haspopup="dialog">
+              <SquareTerminal size={14} />
+              {h.authState === "unsupported" ? m.harness_setup_update() : m.harness_setup_install()}
+            </Button>
+          )}
+          {switchable && agentSwitch(h.id, name)}
+        </>}
+        logo={h.label?.logo}
+        onRemove={remove}
+        onSave={saveLabel(h.id, ownName, harnessesOptions.queryKey, acp)}
+      >
+        {((!remote && h.adapterMissing) || (h.id.startsWith("acp:") && !h.adapterMissing && !h.agentReady && !h.catalogPending) || acp) && (
+          <div className="mb-3 flex items-center gap-2.5">
+            {!remote && h.adapterMissing && <Button size="small" onClick={() => openSetup(h)} disabled={!commands} aria-haspopup="dialog"><SquareTerminal size={14} />{m.acp_install_adapter()}</Button>}
+            {h.id.startsWith("acp:") && !h.adapterMissing && !h.agentReady && !h.catalogPending && <Button size="small" onClick={() => openAuth(h)} aria-haspopup="dialog">{status.label}</Button>}
+            {acp && <><Button size="small" onClick={() => openAcp(acp)}>{m.activity_edit()}</Button><Button size="small" onClick={remove} aria-haspopup="dialog">{m.chat_panel_remove()}</Button></>}
+          </div>
+        )}
+        <div className={cn(KV_CLASS_NAME, "[&_.v]:text-sm")}>
+          {(acp || !h.managed) && (
+            <>
+              <span className="k">{acp ? m.acp_executable() : m.settings_page_binary()}</span>
+              <span className="v">{acp ? formatAcpCommand(acp.executable, acp.arguments) : h.binPath ?? m.settings_not_found_on_path()}</span>
+            </>
+          )}
+          <span className="k">{m.settings_page_version()}</span>
+          <span className="v">{h.version ?? "—"}{h.managed && ` · ${m.settings_page_installed_by_openresearch()}`}</span>
+          {(h.authMethod === "apiKey" || h.authMethod === "thirdParty" || h.authMethod === "local" || claudeProviderLabel(h)) && (
+            <>
+              <span className="k">{m.settings_page_auth()}</span>
+              <span className="v"><AuthLabel h={h} /></span>
+            </>
+          )}
+          {h.account && h.id !== "opencode" && (
+            <>
+              <span className="k">{m.settings_page_account()}</span>
+              <span className="v">{h.account}</span>
+            </>
+          )}
+          {h.org && (
+            <>
+              <span className="k">{m.settings_page_org()}</span>
+              <span className="v">{h.org}</span>
+            </>
+          )}
+          <span className="k">{m.settings_page_agent_models()}</span>
+          <span className="v">
+            {h.catalogPending
+              ? m.onboarding_checking()
+              : h.models.length > 0
+              ? <ModelCount harness={h.id} models={h.models} />
+              : noModels ? m.settings_no_models() : m.settings_none()}
+          </span>
+        </div>
+        {acp ? (h.agentNote || !h.agentReady ? <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{h.agentNote ?? m.acp_setup_help()}</p> : null) : <RunnableNote
+          note={h.agentNote}
+          className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}
+          disabled={remote}
+          resolve={(command) => harnessSetupPath(h, commands, command) ?? settingsCommandPath(command)}
+          onRun={(command, path) => setupRun.start(command, path, h.id)}
+        />}
+        {!h.installed && h.needsConnectionAdapter && <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{m.acp_adapter_help({ name: h.name })}</p>}
+        {(replaceKey || (remove && !acp)) && (
+          <div className="mt-3 flex items-center gap-2">
+            {replaceKey && <Button size="small" onClick={() => openAuth(h)} aria-haspopup="dialog">{m.settings_replace_key()}</Button>}
+            {remove && !acp && <Button size="small" onClick={remove} aria-haspopup="dialog">{m.chat_panel_remove()}</Button>}
+          </div>
+        )}
+      </RecordRow>
+    );
+  };
+
+  const providerRow = (provider: OpenCodeProvider) => {
+    const { key } = providerTile(provider);
+    const kind = provider.kind === "oauth" ? m.add_agent_signed_in() : key ? keyKind(key) : m.add_agent_api_key();
+    const installs = !opencode?.installed && !remote && opencode && setupCommands.data?.opencode;
+    const models = opencode?.models.filter((model) => model.id.startsWith(`${provider.id}/`)) ?? [];
+    const missing = Boolean(opencode?.installed && !opencode.catalogPending && models.length === 0);
+    const lineCount = agentModelLines("opencode", models).length;
+    const remove = () => confirmRemove(provider.name, () => api.removeOpenCodeProvider(provider.id));
+    const detail = !opencode?.installed ? m.settings_needs_opencode()
+      : opencode.catalogPending ? m.common_checking()
+        : lineCount > 0 ? modelsAvailable(lineCount)
+          : m.settings_no_models();
+    return (
+      <RecordRow
+        key={provider.id}
+        {...rowProps(`provider:${provider.id}`)}
+        {...providerMark(provider)}
+        name={provider.name}
+        detail={`${kind} · ${detail}`}
+        off={turnedOff.has(`opencode:${provider.id}`)}
+        warn={missing}
+        action={<>
+          {installs && <Button size="small" onClick={() => openSetup(opencode)} aria-haspopup="dialog"><SquareTerminal size={14} />{m.harness_setup_install()}</Button>}
+          {agentSwitch(`opencode:${provider.id}`, provider.name)}
+        </>}
+        logo={provider.logo}
+        onRemove={remove}
+        onSave={saver((changes) => api.updateAgent(`opencode:${provider.id}`, changes), providersOptions.queryKey)}
+      >
+        <div className={cn(KV_CLASS_NAME, "[&_.v]:text-sm")}>
+          {provider.keyEnding && <><span className="k">{m.onboarding_api_key()}</span><span className="v">{m.settings_key_ending({ ending: provider.keyEnding })}</span></>}
+          {opencode?.installed && (
+            <>
+              <span className="k">{m.settings_page_version()}</span>
+              <span className="v">{m.settings_runs_on_opencode({ version: opencodeVersion(opencode) ?? "—" })}{opencode.managed && ` · ${m.settings_page_installed_by_openresearch()}`}</span>
+            </>
+          )}
+          {models.length > 0 && <><span className="k">{m.settings_page_agent_models()}</span><span className="v"><ModelCount harness="opencode" models={models} /></span></>}
+        </div>
+        <div className="mt-3 flex items-center gap-2">
+          {!remote && provider.kind === "key" && <Button size="small" onClick={() => openReplaceKey(provider)} aria-haspopup="dialog">{m.settings_replace_key()}</Button>}
+          {!remote && provider.kind === "oauth" && missing && <Button size="small" onClick={() => void signInAgain(provider)} aria-haspopup="dialog">{m.harness_setup_login()}</Button>}
+          <Button size="small" onClick={remove} aria-haspopup="dialog">{m.chat_panel_remove()}</Button>
+        </div>
+      </RecordRow>
+    );
+  };
+
+  const endpointRow = (connection: LocalModelConnection) => (
+    <EndpointRow
+      key={connection.id}
+      {...rowProps(`endpoint:${connection.id}`)}
+      connection={connection}
+      harnessReady={opencode?.agentReady ?? false}
+      availableModels={opencode?.models.map((model) => model.id) ?? []}
+      checking={opencode?.catalogPending ?? false}
+      unknown={Boolean(harnessesError)}
+      disabled={remote}
+      off={turnedOff.has(`opencode:${connection.id}`)}
+      action={agentSwitch(`opencode:${connection.id}`, connection.name)}
+      onSave={saver((changes) => api.updateAgent(`opencode:${connection.id}`, changes), endpointsOptions.queryKey)}
+      onRemove={() => confirmRemove(connection.name, () => mutRemoveLocalModel.runAsHeadlessPromise(workspace, connection.id, {}))}
+    />
+  );
+
+  const foundRow = (provider: FoundProvider) => {
+    const key = `opencode:${provider.id}`;
+    const look = foundProviderMark(provider);
+    const models = opencode?.models.filter((model) => model.id.startsWith(`${provider.id}/`)) ?? [];
+    const lineCount = agentModelLines("opencode", models).length;
+    const has = (source: FoundProvider["sources"][number]) => provider.sources.includes(source);
+    const envVar = provider.env?.[0];
+    const savedHere = has("env") && envVar && onOpenEnvVar && envVars.data?.vars.some((v) => v.key === envVar && !v.inProcessEnv);
+    const where = has("config") ? m.settings_found_config()
+      : has("auth") ? m.settings_found_signed_in()
+        : has("env") && envVar ? m.settings_found_env({ name: ltr(envVar) })
+          : m.settings_found_opencode();
+    const count = opencode?.catalogPending ? m.common_checking()
+      : lineCount > 0 ? modelsAvailable(lineCount) : m.settings_no_models();
+    const file = provider.configPath && <code className="wrap-anywhere">{provider.configPath}</code>;
+    const remove = provider.removable && !remote && !opencode?.catalogPending
+      ? () => confirmRemove(look.name, () => api.removeFoundProvider(provider.id), m.settings_remove_found_description())
+      : undefined;
+    return (
+      <RecordRow
+        key={key}
+        {...rowProps(key)}
+        icon={look.icon}
+        brand={look.brand}
+        name={look.name}
+        detail={`${where} · ${count}`}
+        off={turnedOff.has(key)}
+        warn={false}
+        action={agentSwitch(key, look.name)}
+        logo={provider.label?.logo}
+        onRemove={remove}
+        onSave={saveLabel(key, look.name, harnessesOptions.queryKey)}
+      >
+        <div className={cn(KV_CLASS_NAME, "[&_.v]:text-sm")}>
+          {provider.baseUrl && <><span className="k">{m.local_models_address()}</span><span className="v wrap-anywhere">{provider.baseUrl}</span></>}
+          {provider.env?.length ? (
+            <>
+              <span className="k">{m.onboarding_api_key()}</span>
+              <span className="v">
+                {savedHere ? (
+                  <>
+                    <button type="button" className="text-accent-blue-strong underline-offset-2 hover:underline" onClick={() => onOpenEnvVar(envVar)}>{envVar}</button>
+                    {provider.env.slice(1).map((name) => `, ${name}`)}
+                  </>
+                ) : provider.env.join(", ")}
+              </span>
+            </>
+          ) : null}
+          {file && <><span className="k">{m.settings_found_config_file()}</span><span className="v">{file}</span></>}
+          {models.length > 0 && <><span className="k">{m.settings_page_agent_models()}</span><span className="v"><ModelCount harness="opencode" models={models} /></span></>}
+        </div>
+        {!provider.removable && (has("env") && envVar
+          ? <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{(savedHere ? m.settings_found_env_saved_note : m.settings_found_env_note)({ name: ltr(envVar) })}</p>
+          : provider.configPath && <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{m.settings_found_config_note({ path: ltr(provider.configPath) })}</p>)}
+        {remove && (
+          <div className="mt-3 flex items-center gap-2">
+            <Button size="small" onClick={remove} aria-haspopup="dialog">{m.chat_panel_remove()}</Button>
+          </div>
+        )}
+      </RecordRow>
+    );
+  };
+
+  const addButton = <Button onClick={() => openAdd()} disabled={!harnesses} aria-haspopup="dialog"><Plus size={14} />{m.harness_add()}</Button>;
+  const anyAdded = rows.length > 0 || records.length > 0 || Boolean(endpoints.data?.length) || found.length > 0;
+  // A few of the providers Other providers offers, stacked like avatars.
+  const otherProviders = (
+    <span aria-hidden="true" className="flex shrink-0">
+      {(["deepseek", "kimi", "grok"] as const).map((brand) => (
+        <span key={brand} className="-ms-2 grid size-6 place-items-center rounded-full border border-border bg-background first:ms-0">
+          <BrandMark brand={brand} size={14} />
+        </span>
+      ))}
+    </span>
+  );
+  const list = onboarding ? (
+    <>
+      <h3 className={cn(SECTION_CLASS_NAME, "mt-0")}>{m.onboarding_installed()}</h3>
+      {/* Shown as on while OpenCode installs: onboarding waits for it before a first chat that needs it. */}
+      <FreeModelsRow expandable={false} models={freeModels} locked={freeModelsLocked} install={offersFreeModels || onboarding.freeModels.installing ? undefined : onboarding.freeModels} onChange={() => load()} />
+      {rows.map(harnessRow)}
+      {records.filter((provider) => listed(provider.id)).map(providerRow)}
+      {found.filter((provider) => listed(provider.id)).map(foundRow)}
+      {endpoints.data?.filter((connection) => listed(connection.id)).map(endpointRow)}
+      <h3 className={cn(SECTION_CLASS_NAME, "mt-8")}>{anyAdded ? m.onboarding_sign_in_more_accounts() : m.onboarding_sign_in_ai_provider()}</h3>
+      <ChoiceGrid featured columns={3} choices={RECOMMENDED_TILES.map((tile) => ({ key: tile.id, name: tile.name, blurb: tile.blurb?.(), mark: <TileMark tile={tile} size={24} />, select: () => openAdd(tile.id) }))} />
+      <div className="mt-2">
+        <ChoiceGrid columns={2} choices={[
+          { key: "endpoint", name: m.local_models_custom_endpoint(), blurb: m.add_agent_endpoint_blurb(), mark: <Link2 size={24} className="shrink-0" aria-hidden="true" />, select: () => openAdd("endpoint") },
+          { key: "other", name: m.add_agent_other_providers(), blurb: m.onboarding_other_providers_blurb(), mark: otherProviders, select: () => openAdd() },
+        ]} />
+      </div>
+    </>
+  ) : empty && definitions.data && !definitions.isError ? (
+    <p className="text-sm text-subtext">{m.harness_none_added()}</p>
+  ) : (
+    <div className="mt-5">
+      {offersFreeModels && <FreeModelsRow models={freeModels} locked={freeModelsLocked} onChange={() => load()} />}
+      {rows.map(harnessRow)}
+      {records.filter((provider) => listed(provider.id)).map(providerRow)}
+      {found.filter((provider) => listed(provider.id)).map(foundRow)}
+      {endpoints.data?.filter((connection) => listed(connection.id)).map(endpointRow)}
+    </div>
+  );
+
+  const catalogError = !harnesses && harnessesError;
+  const retry = catalogError || (onboarding && (refresh.isPending || refresh.error));
+  const refreshLabel = retry ? m.app_retry() : onboarding ? null : m.settings_page_refresh();
 
   return (
     <>
-      <h2>{m.settings_page_harnesses()}</h2>
-      {!remote && setupHarness && setupCommands.data && (
-        <HarnessSetupDialog
-          harness={setupHarness}
-          commands={setupCommands.data[setupHarness.id]}
-          onClose={() => setSetupHarness(null)}
-        />
-      )}
-      <div className="mt-3 mb-3.5 w-fit max-w-full [&_.option-menu]:w-max">
-        <OptionPicker
-          variant="field"
-          dropDown
-          title={m.settings_page_harnesses()}
-          choices={orderedHarnesses.map((harness) => ({ id: harness.id, label: harness.name }))}
-          value={h?.id ?? null}
-          onSelect={(id) => {
-            const selected = orderedHarnesses.find((harness) => harness.id === id);
-            if (selected) setActive(selected.id);
-          }}
-          renderIcon={(choice) => {
-            const harness = orderedHarnesses.find((harness) => harness.id === choice.id);
-            return harness && <HarnessLogo harness={harness.id} />;
-          }}
-          renderLabel={(choice) => {
-            const harness = orderedHarnesses.find((harness) => harness.id === choice.id);
-            const status = harness && harnessStatus(harness);
-            return (
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                {choice.label}
-                {status && (
-                  <>
-                    <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full bg-muted [&.ok]:bg-accent-green [&.err]:bg-accent-red [&.warn]:bg-accent-amber ${status.cls}`} />
-                    <span className="sr-only">{status.label}</span>
-                  </>
-                )}
-              </span>
-            );
-          }}
-        />
+      {catalogError && !refresh.error && <p role="alert" className="text-sm text-accent-red">{catalogError.message}</p>}
+      <div className="my-3 flex flex-wrap items-start gap-2 empty:hidden">
+        {!onboarding && addButton}
+        <RefreshAgents refresh={refresh} label={refreshLabel} />
       </div>
-      {!harnesses ? (
-        <LoadingRow>
-          <Spinner /> {m.settings_page_detecting_harnesses()}
-        </LoadingRow>
-      ) : !h ? null : (
-        <div className={SETTINGS_CARD_CLASS_NAME}>
-          <div className="settings-card-head flex items-center gap-2.5 mb-3">
-            <Badge variant={harnessStatus(h).variant}>{harnessStatus(h).label}</Badge>
-            <div className="spacer flex-1" />
-            {!remote && !h.catalogPending && h.installed && !h.installBroken && !h.authenticated && !h.needsConfigRepair && h.authMethod !== "local" && h.authMethod !== "apiKey" && h.authState !== "unsupported" && (
-              <Button size="small" onClick={() => setSetupHarness(h)} disabled={!setupCommands.data} aria-haspopup="dialog">
-                <SquareTerminal size={14} /> {m.harness_setup_login()}
-              </Button>
-            )}
-            <Button size="small" onClick={() => load(true, true)} disabled={refreshing}>
-              <RefreshCw size={12} className={refreshing ? "animate-[spin_0.9s_linear_infinite]" : ""} /> {m.settings_page_refresh()}
-            </Button>
-          </div>
-          <div className={cn(KV_CLASS_NAME, "[&_.v]:text-sm")}>
-            <span className="k">{m.settings_page_binary()}</span>
-            <span className="v">{h.binPath ?? m.settings_not_found_on_path()}</span>
-            <span className="k">{m.settings_page_version()}</span>
-            <span className="v">{h.version ?? "—"}</span>
-            <span className="k">{m.settings_page_auth()}</span>
-            <span className="v">
-              <AuthLabel h={h} />
-            </span>
-            {h.account && (
-              <>
-                <span className="k">{h.id === "opencode" ? m.settings_providers() : m.settings_page_account()}</span>
-                <span className="v">{h.account}</span>
-              </>
-            )}
-            {h.org && (
-              <>
-                <span className="k">{m.settings_page_org()}</span>
-                <span className="v">{h.org}</span>
-              </>
-            )}
-            {h.plan && (
-              <>
-                <span className="k">{m.settings_page_plan()}</span>
-                <span className="v">{h.plan}</span>
-              </>
-            )}
-            <span className="k">{m.settings_page_agent_models()}</span>
-            <span className="v">
-              {h.catalogPending
-                ? m.onboarding_checking()
-                : h.models.length > 0
-                ? m.settings_models_available({ count: fmtNumber(h.models.length), models: new Intl.ListFormat(getLocale()).format(h.models.slice(0, 4).map((model) => ltr(harnessModelLabel(model)))) })
-                : m.settings_none()}
-            </span>
-          </div>
-          <RunnableNote
-            note={h.agentNote}
-            className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}
-            disabled={remote}
-            resolve={(command) => harnessSetupPath(h, setupCommands.data?.[h.id], command) ?? settingsCommandPath(command)}
-            onRun={(command, path) => setupRun.start(command, path, h.id)}
-          />
-          {setupRun.run && (
-            // Hidden, not unmounted, while another harness tab is showing: a
-            // switch mid-OAuth must not kill the sign-in.
-            <div hidden={setupRun.run.owner !== h.id}>
-              <CommandRunTerminal run={setupRun.run} onComplete={() => load(true, true)} onClose={setupRun.clear} />
-            </div>
-          )}
-          {h.id === "opencode" && <LocalModelSetup installed={h.installed} />}
-          {h.id === "claude-code" && autoContinueOnLimit && (
-            <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
-              <div>
-                <div className="project-default-title text-base font-medium">{m.settings_page_auto_continue_on_limit()}</div>
-                <p>{m.settings_page_auto_continue_on_limit_hint()}</p>
-              </div>
-              <Switch
-                type="button"
-                checked={autoContinueOnLimit.enabled}
-                aria-label={m.settings_page_auto_continue_on_limit()}
-                disabled={setAutoContinueOnLimitMutation.isPending}
-                onClick={() => setAutoContinueOnLimitMutation.mutate(!autoContinueOnLimit.enabled)}
-              />
+      {definitions.isError && <p role="alert" className="text-sm text-accent-red">{m.acp_definitions_load_failed()} <Button variant="ghost" onClick={() => void definitions.refetch()}>{m.app_retry()}</Button></p>}
+      {harnesses ? list : !catalogError && (
+        <LoadingRow><Spinner /> {m.settings_page_detecting_harnesses()}</LoadingRow>
+      )}
+      {setupRun.run && <CommandRunTerminal run={setupRun.run} onComplete={() => load(true)} onClose={setupRun.clear} />}
+    </>
+  );
+}
+
+function AgentRowButton({ expanded, controls, onToggle, mark, name, detail, warn, spaceForAction }: {
+  expanded: boolean;
+  controls: string;
+  onToggle: () => void;
+  mark: ReactNode;
+  name: string;
+  detail: ReactNode;
+  warn: boolean;
+  spaceForAction: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={expanded}
+      aria-controls={controls}
+      className={cn(AGENT_ROW_CLASS_NAME, "w-full text-start text-text hover:bg-surface focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-focus focus-visible:outline-offset-[-2px]")}
+    >
+      {mark}
+      <span className={cn("flex min-w-0 flex-1 flex-col gap-0.5", spaceForAction && "me-26")}>
+        <span className="font-medium">{name}</span>
+        <span dir="auto" className={cn("wrap-anywhere text-sm", warn ? "text-accent-amber" : "text-subtext")}>{detail}</span>
+      </span>
+      <ChevronDown size={16} aria-hidden="true" className={cn("shrink-0 text-muted", expanded && "rotate-180")} />
+    </button>
+  );
+}
+
+type RecordChanges = { name?: string; icon?: AgentIcon; logo?: string | null };
+
+/** How many models an agent offers, as the model picker counts them; hovering lists them. */
+function ModelCount({ harness, models }: { harness: string; models: HarnessModel[] }) {
+  const lines = agentModelLines(harness, models);
+  const shown = lines.slice(0, 15).map((line) => tidyModelName(line.label));
+  const more = lines.length - shown.length;
+  return (
+    <Tooltip content={[...shown, ...(more > 0 ? [m.add_agent_models_more({ count: fmtNumber(more) })] : [])].join("\n")} className="rounded-sm">
+      <span className="underline decoration-muted decoration-dotted underline-offset-4">{modelsAvailable(lines.length)}</span>
+    </Tooltip>
+  );
+}
+
+/** An agent OpenResearch keeps: its icon and name, which its details edit in place. */
+function RecordRow({ expandable, expanded, controls, onToggle, icon, brand, logo, name, detail, off = false, warn, action, onRemove, onSave, children }: {
+  /** Whether the row opens its details, or shows only its name and action unless it needs attention. */
+  expandable: boolean;
+  expanded: boolean;
+  controls: string;
+  onToggle: () => void;
+  icon: AgentIcon;
+  brand: Logo;
+  /** The logo pinned on this row. */
+  logo?: string;
+  name: string;
+  detail: ReactNode;
+  /** Turned off, which its detail says in place of the rest. */
+  off?: boolean;
+  warn: boolean;
+  /** What the row needs first, beside its chevron. */
+  action: ReactNode;
+  /** Removes the agent after a confirm; a row that doesn't open its details offers it beside the action. */
+  onRemove?: () => void;
+  onSave: (changes: RecordChanges) => Promise<void>;
+  children: ReactNode;
+}) {
+  // Shown while a save is on its way, so a pick or a rename holds instead of flickering back.
+  const [picked, setPicked] = useState<{ icon: AgentIcon; logo?: string | null } | null>(null);
+  const [draft, setDraft] = useState<string | null>(null);
+  const latestIcon = useRef(0);
+  const shownLogo = picked?.logo === undefined ? logo : picked.logo ?? undefined;
+  const shownBrand = (picked?.logo && logoMark(picked.logo)) || brand;
+  const shownDetail = off && !warn ? m.settings_agent_off() : detail;
+  const save = (changes: RecordChanges) => onSave(changes).catch((error: unknown) => showAlert(error instanceof Error ? error.message : String(error), "error"));
+  const rename = () => {
+    const next = draft?.trim();
+    if (!next || next === name) { setDraft(null); return; }
+    void save({ name: next }).finally(() => setDraft(null));
+  };
+
+  if (!expandable && !warn) {
+    return (
+      <div className={AGENT_CARD_CLASS_NAME}>
+        <div className={AGENT_ROW_CLASS_NAME}>
+          <AgentIconTile icon={icon} brand={brand} outline={false} />
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="font-medium">{name}</span>
+            <span dir="auto" className={cn("wrap-anywhere text-sm", warn ? "text-accent-amber" : "text-subtext")}>{shownDetail}</span>
+          </span>
+          {(action || onRemove) && (
+            <div className="flex shrink-0 items-center gap-2">
+              {action}
+              {onRemove && (
+                <Tooltip interactive content={m.settings_remove_agent({ name: ltr(name) })}>
+                  <IconButton className="[&:hover:not(:disabled)]:text-accent-red" aria-label={m.settings_remove_agent({ name: ltr(name) })} aria-haspopup="dialog" onClick={onRemove}>
+                    <X size={16} />
+                  </IconButton>
+                </Tooltip>
+              )}
             </div>
           )}
         </div>
+      </div>
+    );
+  }
+  return (
+    <div className={AGENT_CARD_CLASS_NAME}>
+      <div className="relative">
+        <AgentRowButton expanded={expanded} controls={controls} onToggle={onToggle} mark={<AgentIconTile icon={picked?.icon ?? icon} brand={shownBrand} />} name={draft?.trim() || name} detail={shownDetail} warn={warn} spaceForAction={Boolean(action)} />
+        {action && <div className="absolute end-10.25 top-1/2 flex -translate-y-1/2 items-center gap-2">{action}</div>}
+      </div>
+      <div id={controls} hidden={!expanded} className="px-3.5 pb-4 pt-2">
+        {expanded && (
+          <>
+            <div className="mb-4 flex items-end gap-3">
+              <AgentIconButton
+                value={picked?.icon ?? icon}
+                brand={shownBrand}
+                logo={shownLogo}
+                onChange={(next, nextLogo) => {
+                  const pick = ++latestIcon.current;
+                  setPicked({ icon: next, logo: nextLogo });
+                  void save({ icon: next, ...(nextLogo !== undefined ? { logo: nextLogo } : {}) }).finally(() => { if (latestIcon.current === pick) setPicked(null); });
+                }}
+              />
+              <label className="grid min-w-0 flex-1 gap-1 text-sm text-subtext">
+                <span>{m.agent_name()}</span>
+                <Input
+                  value={draft ?? name}
+                  maxLength={80}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onBlur={rename}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") event.currentTarget.blur();
+                    else if (event.key === "Escape") setDraft(null);
+                  }}
+                />
+              </label>
+            </div>
+            {children}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EndpointRow({ connection, harnessReady, availableModels, checking, unknown, disabled, action, onSave, onRemove, ...row }: {
+  expandable: boolean;
+  expanded: boolean;
+  controls: string;
+  onToggle: () => void;
+  off: boolean;
+  action: ReactNode;
+  connection: LocalModelConnection;
+  harnessReady: boolean;
+  availableModels: string[];
+  checking: boolean;
+  unknown: boolean;
+  disabled: boolean;
+  onSave: (changes: RecordChanges) => Promise<void>;
+  onRemove: () => void;
+}) {
+  const { checkLocalModel } = useWorkspace().api;
+  const { refreshHarnesses } = useWorkspace().queries;
+
+  const probe = useMutation({ mutationFn: async () => {
+    try { await checkLocalModel(connection.id); }
+    finally { await refreshHarnesses(true); }
+  } });
+  const modelIds = Object.keys(connection.models);
+  const connected = modelIds.length > 0 && harnessReady && modelIds.every((id) => availableModels.includes(`${connection.id}/${id}`));
+  const pending = probe.isPending || checking;
+  const status = pending ? m.common_checking() : unknown ? m.settings_page_unknown() : connected ? m.local_models_connected() : m.model_picker_unavailable();
+  return (
+    <RecordRow
+      {...row}
+      {...endpointMark(connection)}
+      name={connection.name}
+      detail={[status, modelIds.join(", ")].filter(Boolean).join(" · ")}
+      warn={!pending && !unknown && !connected && !row.off}
+      action={action}
+      logo={connection.logo}
+      onRemove={disabled ? undefined : onRemove}
+      onSave={onSave}
+    >
+      <div className={cn(KV_CLASS_NAME, "[&_.v]:text-sm")}>
+        <span className="k">{m.local_models_address()}</span>
+        <span className="v">{connection.baseUrl}</span>
+        <span className="k">{m.settings_page_agent_models()}</span>
+        <span className="v">{modelIds.join(", ") || m.settings_none()}</span>
+      </div>
+      {probe.error && !connected && <p className="mt-2 mb-0 text-sm text-accent-red" role="alert">{probe.error.message}</p>}
+      <div className="mt-3 flex items-center gap-2">
+        <Button size="small" disabled={disabled || probe.isPending} onClick={() => probe.mutate()}><RefreshCw size={14} />{m.onboarding_re_check()}</Button>
+        <Button size="small" disabled={disabled} onClick={onRemove} aria-haspopup="dialog">{m.chat_panel_remove()}</Button>
+      </div>
+    </RecordRow>
+  );
+}
+
+/** Labs whose free models the Free Models row names before others'. */
+const FEATURED_FREE_LABS: readonly string[] = ["deepseek", "thinkingmachines"];
+
+/** OpenCode's install for the free models while OpenCode is missing: what stopped it, and how to start it again. */
+type FreeModelsInstall = { error: string | null; onInstall: () => void };
+
+/** OpenCode's free models: on until switched off here, or as OpenCode Go is added. Until OpenCode is installed, `install` stands in for the switch. */
+function FreeModelsRow({ expandable = true, models, locked, install, onChange }: {
+  expandable?: boolean;
+  models: HarnessModel[];
+  /** Nothing else can start a chat, so the free models stay on. */
+  locked: boolean;
+  install?: FreeModelsInstall;
+  onChange: () => void;
+}) {
+  const workspace = useWorkspace();
+  const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
+  if (!uiState) return null;
+  // Lines up with the switches of rows that also have a chevron.
+  const end = expandable ? "me-6.5" : undefined;
+
+  // Two the user may know by their lab, featured labs first, named inline in the sentence the message words around them.
+  const labRank = (model: HarnessModel) => {
+    const rank = FEATURED_FREE_LABS.indexOf(modelLab(model, "opencode") ?? "");
+    return rank < 0 ? FEATURED_FREE_LABS.length : rank;
+  };
+  const named = agentModelLines("opencode", models)
+    .filter((line) => modelLab(line.offers[0].model, "opencode"))
+    .sort((a, b) => labRank(a.offers[0].model) - labRank(b.offers[0].model))
+    .slice(0, 2);
+  const slot = "\u0000";
+  const sentence = m.settings_free_models_list({ first: slot, second: slot }).split(slot);
+  const description = named.length === 2 ? sentence.flatMap((text, index) => {
+    const line = named[index];
+    const model = line && (
+      <span key={line.key} className="inline-flex items-center gap-1 align-bottom text-text">
+        <ModelMark model={line.offers[0].model} harness="opencode" size={12} />{tidyModelName(line.label)}
+      </span>
+    );
+    return model ? [text, model] : [text];
+  }) : m.settings_free_models_description();
+  return (
+    <div className={AGENT_CARD_CLASS_NAME}>
+      <div className={AGENT_ROW_CLASS_NAME}>
+        <AgentIconTile {...FREE_MODELS_MARK} outline={expandable} />
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className="font-medium">{m.settings_free_models()}</div>
+          <p className={cn("m-0 text-sm text-pretty", install?.error ? "text-accent-amber" : "text-subtext")}>{install?.error ?? description}</p>
+        </div>
+        {install ? (
+          <Button size="small" className={end} onClick={install.onInstall}>{install.error ? m.app_retry() : m.harness_setup_install()}</Button>
+        ) : locked && uiState.opencodeFreeModels ? (
+          // Focusable and hoverable while it can't change, so the reason reaches the user.
+          <Tooltip interactive content={m.settings_free_models_locked()} className={cn("rounded-full", end)}>
+            <Switch type="button" className="cursor-default opacity-45" checked aria-disabled aria-label={m.settings_free_models()} aria-description={m.settings_free_models_locked()} />
+          </Tooltip>
+        ) : (
+          <Switch
+            type="button"
+            className={end}
+            checked={uiState.opencodeFreeModels}
+            aria-label={m.settings_free_models()}
+            onClick={() => mutUpdateUiState.runWithOptions(workspace, { opencodeFreeModels: !uiState.opencodeFreeModels }, { onSuccessData: onChange })}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function NestedDelegationRow() {
+  const workspace = useWorkspace();
+  const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
+  if (!uiState) return null;
+  return (
+    <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
+      <div>
+        <div className="project-default-title text-base font-medium">{m.settings_nested_subagents()}</div>
+        <p>{m.settings_nested_subagents_description()}</p>
+      </div>
+      <Switch
+        type="button"
+        checked={uiState.nestedDelegation}
+        aria-label={m.settings_nested_subagents()}
+        onClick={() => mutUpdateUiState.run(workspace, { nestedDelegation: !uiState.nestedDelegation })}
+      />
+    </div>
+  );
+}
+
+/** Whether a cheap model watches runs and keeps chats' status, and whether new chats keep one; an older server has neither row. */
+export function RunWatchingRow() {
+  const workspace = useWorkspace();
+  const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
+  if (uiState?.runWatching === undefined) return null;
+  const forNewChats = uiState.statusForNewChats;
+  return (
+    <>
+      <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
+        <div>
+          <div className="project-default-title text-base font-medium">{m.settings_watch_runs()}</div>
+          <p>{m.settings_watch_runs_sends()}</p>
+        </div>
+        <Switch
+          type="button"
+          checked={uiState.runWatching}
+          aria-label={m.settings_watch_runs()}
+          onClick={() => mutUpdateUiState.run(workspace, { runWatching: !uiState.runWatching })}
+        />
+      </div>
+      {forNewChats !== undefined && (
+        <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
+          <div>
+            <div className="project-default-title text-base font-medium">{m.settings_status_new_chats()}</div>
+            <p>{uiState.runWatching ? m.settings_status_new_chats_description() : m.settings_status_new_chats_needs_watching({ setting: m.settings_watch_runs() })}</p>
+          </div>
+          <Switch
+            type="button"
+            checked={uiState.runWatching && forNewChats}
+            disabled={!uiState.runWatching}
+            aria-label={m.settings_status_new_chats()}
+            onClick={() => mutUpdateUiState.run(workspace, { statusForNewChats: !forNewChats })}
+          />
+        </div>
       )}
     </>
+  );
+}
+
+/** Whether a Claude turn that stopped on its usage limit resumes by itself at the reset time. */
+function AutoContinueOnLimitRow() {
+  const workspace = useWorkspace();
+  const options = workspace.queries.getAutoContinueOnLimitQuery();
+  const { data: settings } = useQuery(options);
+  if (!settings) return null;
+  return (
+    <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
+      <div>
+        <div className="project-default-title text-base font-medium">{m.settings_page_auto_continue_on_limit()}</div>
+        <p>{m.settings_page_auto_continue_on_limit_hint()}</p>
+      </div>
+      <Switch
+        type="button"
+        checked={settings.enabled}
+        aria-label={m.settings_page_auto_continue_on_limit()}
+        onClick={() => void workspace.api
+          .setAutoContinueOnLimit(!settings.enabled)
+          .then((saved) => workspace.setScopedQueryData(options.queryKey, saved))}
+      />
+    </div>
+  );
+}
+
+/** The model that reviews OpenCode's Auto requests; the chat's own until one is picked. */
+function AutoReviewerRow() {
+  const workspace = useWorkspace();
+  const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
+  const { data: harnesses } = useQuery(workspace.queries.getHarnessesQuery());
+  const opencode = harnesses?.find((h) => h.id === "opencode");
+  if (!uiState || !opencode?.agentReady) return null;
+  const labels = opencode.models.map((model) => tidyModelName(model.displayName ?? modelLabel(model.id)));
+  const choices = [
+    { id: "", label: m.settings_auto_reviewer_same() },
+    ...opencode.models.map((model, index) => ({
+      id: model.id,
+      label: labels.filter((label) => label === labels[index]).length > 1 ? `${labels[index]} · ${model.id.split("/")[0]}` : labels[index],
+    })),
+  ];
+  return (
+    <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
+      <div>
+        <div className="project-default-title text-base font-medium">{m.settings_auto_reviewer()}</div>
+        <p>{m.settings_auto_reviewer_description()}</p>
+      </div>
+      <div className="w-64 shrink-0">
+        <OptionPicker
+          choices={choices}
+          value={uiState.opencodeReviewModel ?? ""}
+          searchPlaceholder={m.model_picker_search_models()}
+          title={m.settings_auto_reviewer()}
+          header={m.settings_auto_reviewer()}
+          renderIcon={(choice) => {
+            const model = opencode.models.find((item) => item.id === choice.id);
+            return model ? <ModelMark model={model} harness="opencode" size={16} /> : <MessageSquare size={16} className="block shrink-0 text-muted" aria-hidden="true" />;
+          }}
+          variant="field"
+          floating
+          dropDown
+          onSelect={(id) => mutUpdateUiState.run(workspace, { opencodeReviewModel: id })}
+        />
+      </div>
+    </div>
   );
 }
 
@@ -583,6 +1386,7 @@ function K8sHealthBadge({ s }: { s: K8sSettings }) {
   if (!p.kubectlFound) return <Badge variant="error">{m.settings_page_kubectl_not_found()}</Badge>;
   if (!p.reachable) return <Badge variant="error">{m.settings_page_cluster_unreachable()}</Badge>;
   if (!p.canCreateJobs) return <Badge variant="error">{m.settings_page_no_job_create_permission()}</Badge>;
+  if (!p.canPatchJobs) return <Badge variant="error">{m.settings_page_no_job_patch_permission()}</Badge>;
   return <Badge variant="success">{m.settings_page_connected()}</Badge>;
 }
 
@@ -591,26 +1395,18 @@ function K8sSection({
 }: {
   onEditState?: (state: { dirty: boolean; saving: boolean }) => void;
 }) {
-  const saveK8sSettingsMutation = useMutation({ mutationFn: saveK8sSettings });
+  const workspace = useWorkspace();
+  const { getK8sSettingsQuery } = workspace.queries;
+  const { queryClient } = workspace;
 
-  const settingsOptions = getK8sSettingsQuery();
-  const settingsQuery = useQuery(settingsOptions);
+  const settingsQuery = useQuery(getK8sSettingsQuery());
   const settings = settingsQuery.data ?? null;
-  const setSettings = (value: React.SetStateAction<K8sSettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const loadError = settings ? null : settingsQuery.error?.message ?? null;
   const [context, setContext] = useState("");
   const [namespace, setNamespace] = useState("");
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const apply = (s: K8sSettings) => {
-    setSettings(s);
-    setContext(s.context ?? "");
-    setNamespace(s.namespace);
-  };
 
   const previousSettings = useRef<K8sSettings | null>(null);
   useEffect(() => {
@@ -652,7 +1448,9 @@ function K8sSection({
     setSaving(true);
     setError(null);
     try {
-      apply(await saveK8sSettingsMutation.mutateAsync({ context, namespace: namespace.trim() }));
+      const saved = await mutSaveK8sSettings.runAsHeadlessPromise(workspace, { context, namespace: namespace.trim() }, {});
+      setContext(saved.context ?? "");
+      setNamespace(saved.namespace);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -721,7 +1519,7 @@ function K8sSection({
             {error && <p className="m-0 text-sm text-accent-red whitespace-pre-wrap break-words">{error}</p>}
             <div className="flex justify-end gap-2">
               <Button type="button" onClick={() => void checkAgain()} disabled={saving || checking || !unchanged}>
-                <RefreshCw size={13} /> {checking ? m.common_checking() : m.settings_check_again()}
+                <RefreshCw size={14} /> {checking ? m.common_checking() : m.settings_check_again()}
               </Button>
               <Button variant="primary" type="submit" disabled={saving || checking || unchanged}>
                 {saving ? m.common_saving() : m.common_save()}
@@ -737,14 +1535,12 @@ function K8sSection({
 // --- compute (modal) ------------------------------------------------------------
 
 function ModalSection() {
-  const saveModalTokenMutation = useMutation({ mutationFn: (args: Parameters<typeof saveModalToken>) => saveModalToken(...args) });
+  const workspace = useWorkspace();
+  const { getModalSettingsQuery } = workspace.queries;
+  const { queryClient } = workspace;
 
-  const sOptions = getModalSettingsQuery();
-  const sQuery = useQuery(sOptions);
+  const sQuery = useQuery(getModalSettingsQuery());
   const s = sQuery.data ?? null;
-  const setS = (value: React.SetStateAction<ModalSettings | null>) => {
-    setScopedQueryData(sOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const [actionError, setError] = useState<string | null>(null);
   const error = actionError ?? sQuery.error?.message ?? null;
   const [tokenId, setTokenId] = useState("");
@@ -772,7 +1568,7 @@ function ModalSection() {
     setSaving(true);
     setError(null);
     try {
-      setS(await saveModalTokenMutation.mutateAsync([tokenId.trim(), tokenSecret.trim()]));
+      await mutSaveModalToken.runAsHeadlessPromise(workspace, tokenId.trim(), tokenSecret.trim(), {});
       setTokenId("");
       setTokenSecret("");
     } catch (err) {
@@ -816,9 +1612,179 @@ function ModalSection() {
         {error && <p className="m-0 text-sm text-accent-red">{error}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" disabled={loading || saving} onClick={() => void refresh()}>
-            <RefreshCw size={13} /> {m.settings_page_refresh()}
+            <RefreshCw size={14} /> {m.settings_page_refresh()}
           </Button>
           <Button variant="primary" type="submit" disabled={!tokenId.trim() || !tokenSecret.trim() || loading || saving || s?.processEnv}>
+            {saving ? m.common_saving() : m.common_save()}
+          </Button>
+        </div>
+      </form>
+    </>
+  );
+}
+
+// --- compute (vercel) ------------------------------------------------------------
+
+/** Offered when the team has no project by this name; orx creates it on save. */
+const VERCEL_NEW_PROJECT = "openresearch";
+
+const VERCEL_PLAN_LIMITS: Record<VercelPlan, () => string> = {
+  hobby: m.settings_vercel_plan_hobby,
+  pro: m.settings_vercel_plan_pro,
+  enterprise: m.settings_vercel_plan_enterprise,
+};
+
+function VercelSection() {
+  const workspace = useWorkspace();
+  const { getVercelScopes } = workspace.api;
+  const { getVercelSettingsQuery } = workspace.queries;
+
+  const sQuery = useQuery(getVercelSettingsQuery());
+  const s = sQuery.data ?? null;
+  const [token, setToken] = useState("");
+  const [pickedTeam, setPickedTeam] = useState<string | null>(null);
+  const [pickedProject, setPickedProject] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const typedToken = useDebouncedValue(token.trim(), 400);
+
+  const savedScopes = s?.scopes ?? null;
+  const lookup = typedToken || (pickedTeam && pickedTeam !== savedScopes?.teamId)
+    ? { token: typedToken || null, teamId: pickedTeam }
+    : null;
+  const lookupQuery = useQuery({
+    queryKey: workspace.workspaceKey("vercelScopes", lookup?.token, lookup?.teamId),
+    queryFn: () => getVercelScopes(lookup!.token, lookup!.teamId),
+    enabled: lookup !== null,
+    retry: false,
+    gcTime: 0,
+  });
+  const scopes = lookup ? lookupQuery.data ?? null : savedScopes;
+  const lookupError = lookup ? lookupQuery.error?.message ?? null : s?.error ?? null;
+  const finding = lookup !== null && lookupQuery.isFetching;
+
+  const teamId = pickedTeam ?? scopes?.teamId ?? null;
+  const team = scopes?.teams.find((item) => item.id === teamId) ?? null;
+  const projects = scopes?.teamId === teamId ? scopes.projects : [];
+  const hasDefaultProject = projects.some((project) => project.name === VERCEL_NEW_PROJECT);
+  const savedProject = teamId === savedScopes?.teamId && projects.some((project) => project.id === s?.projectId)
+    ? s?.projectId ?? null
+    : null;
+  const projectId = pickedProject
+    ?? savedProject
+    ?? projects.find((project) => project.name === VERCEL_NEW_PROJECT)?.id
+    ?? "new";
+  const projectChoices = [
+    ...(hasDefaultProject ? [] : [{ id: "new", label: m.settings_vercel_new_project({ name: VERCEL_NEW_PROJECT }) }]),
+    ...projects.map((project) => ({ id: project.id, label: project.name })),
+  ];
+
+  const locked = !!s?.processEnv;
+  const changed = !!typedToken || teamId !== savedScopes?.teamId || projectId !== s?.projectId;
+  const canSave = !locked && !saving && !finding && changed && !!scopes && !!teamId && (!!typedToken || !!s?.maskedToken);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!canSave || !teamId) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await mutSaveVercelSetup.runAsHeadlessPromise(workspace, {
+        token: typedToken || null,
+        teamId,
+        projectId: projectId === "new" ? null : projectId,
+        newProject: projectId === "new" ? VERCEL_NEW_PROJECT : null,
+      }, {});
+      setToken("");
+      setPickedTeam(null);
+      setPickedProject(null);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!s) {
+    return sQuery.error
+      ? <div className="error">{sQuery.error.message}</div>
+      : <LoadingRow><Spinner /> {m.settings_page_checking_vercel()}</LoadingRow>;
+  }
+
+  return (
+    <>
+      <dl className="m-0 flex items-center justify-between gap-4 text-sm">
+        <dt className="font-medium text-subtext">{m.settings_page_status()}</dt>
+        <dd className="m-0">
+          {!s.configured ? (
+            <Badge variant="warning">{m.settings_page_not_configured()}</Badge>
+          ) : s.error ? (
+            <Badge variant="error">{m.settings_vercel_cant_connect()}</Badge>
+          ) : (
+            <Badge variant="success">{m.settings_page_ready()}</Badge>
+          )}
+        </dd>
+      </dl>
+      {locked && <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_vercel_env_override()}</p>}
+      {!locked && s.oidc && <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_vercel_replaces_oidc()}</p>}
+      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+        <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
+          {s.maskedToken ? m.settings_replace_token() : m.settings_vercel_access_token()}
+          <Input
+            type="password"
+            value={token}
+            onChange={(event) => {
+              setToken(event.target.value);
+              setPickedTeam(null);
+              setPickedProject(null);
+            }}
+            placeholder={s.maskedToken ?? undefined}
+            autoComplete="new-password"
+            disabled={locked}
+          />
+        </label>
+        <a className="self-start text-sm text-subtext underline" href="https://vercel.com/account/settings/tokens" target="_blank" rel="noreferrer">
+          {m.settings_vercel_create_token()}
+        </a>
+        {finding && !scopes ? (
+          <LoadingRow><Spinner /> {m.settings_vercel_finding_teams()}</LoadingRow>
+        ) : lookupError ? (
+          <p className="m-0 text-sm text-accent-red break-words">{lookupError}</p>
+        ) : scopes && (
+          <>
+            <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
+              {m.settings_vercel_team()}
+              <OptionPicker
+                choices={scopes.teams.map((item) => ({ id: item.id, label: item.name }))}
+                value={teamId}
+                variant="field"
+                floating
+                dropDown
+                disabled={locked || saving}
+                onSelect={(id) => {
+                  setPickedTeam(id);
+                  setPickedProject(null);
+                }}
+              />
+              {team?.plan && <span className="font-normal">{VERCEL_PLAN_LIMITS[team.plan]()}</span>}
+            </label>
+            <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
+              {m.settings_vercel_project()}
+              <OptionPicker
+                choices={projectChoices}
+                value={projectId}
+                variant="field"
+                floating
+                dropDown
+                disabled={locked || saving || finding}
+                onSelect={setPickedProject}
+              />
+            </label>
+          </>
+        )}
+        {saveError && <p className="m-0 text-sm text-accent-red break-words">{saveError}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="primary" type="submit" disabled={!canSave}>
             {saving ? m.common_saving() : m.common_save()}
           </Button>
         </div>
@@ -834,6 +1800,9 @@ const CONNECTION_BADGE_CONNECTING_CLASS = "rounded-sm border-accent-blue bg-acce
 const SSH_MASTER_POLL_MS = 5_000;
 
 function useSshMasterStatuses(hosts: string[]) {
+  const { workspaceScope, isCurrentScope, setScopedQueryData } = useWorkspace();
+  const { getSshMasterStatusQuery } = useWorkspace().queries;
+
   const scope = workspaceScope();
   const options = hosts.map((host) => getSshMasterStatusQuery(host));
   const queries = useQueries({ queries: options.map((query) => ({ ...query, refetchInterval: SSH_MASTER_POLL_MS })) });
@@ -843,6 +1812,31 @@ function useSshMasterStatuses(hosts: string[]) {
   };
   return [statuses, markRunning] as const;
 }
+
+/** The run engine's view of a host, when it has one worth showing over the last manual check. */
+function EngineHostCell({ host }: { host: EngineHost }) {
+  let badge = <Badge className="rounded-sm" variant="success">{m.settings_host_connected()}</Badge>;
+  let note: string | null = null;
+
+  if (host.status === "needs_auth") {
+    badge = <Badge className="rounded-sm" variant="warning">{m.status_needs_auth()}</Badge>;
+  } else if (host.status === "backoff") {
+    badge = <Badge className="rounded-sm" variant="warning">{m.status_unreachable()}</Badge>;
+    const since = fmtClock(host.sinceMs);
+    note = host.nextRetryMs === null
+      ? m.settings_host_since({ time: since })
+      : m.settings_host_since_next_try({ time: since, next: fmtClock(host.nextRetryMs) });
+  }
+
+  return (
+    <div className="flex flex-col items-start gap-1" role="status">
+      {badge}
+      {note && <span className="text-xs text-subtext">{note}</span>}
+    </div>
+  );
+}
+
+const ENGINE_HOST_SHOWN: ReadonlySet<EngineHost["status"]> = new Set(["live", "backoff", "needs_auth"]);
 
 function HostTestCell({ test, connecting, masterRunning, containerFailed = false }: { test: SshPreflight | undefined; connecting: boolean; masterRunning: boolean | null | undefined; containerFailed?: boolean }) {
   if (connecting)
@@ -875,11 +1869,17 @@ function HostTestCell({ test, connecting, masterRunning, containerFailed = false
   );
 }
 
-function SshSection({ remote = false }: { remote?: boolean }) {
+function SshSection() {
+  const { id: elementId } = useContext(WorkspaceDomContext);
+  const workspace = useWorkspace();
+  const { useEngineHosts, getSshSettingsQuery } = workspace.queries;
+  const { takeHostConnect, onHostConnectRequest } = workspace.events;
+  const { testSshExecution } = workspace.api;
+  const { dialogs } = workspace;
+
   const hostsOptions = getSshSettingsQuery();
   const hostsQuery = useQuery(hostsOptions);
   const hosts = hostsQuery.data?.hosts ?? (hostsQuery.isError ? [] : null);
-  const [configOpen, setConfigOpen] = useState(false);
   const [tests, setTests] = useState<Record<string, SshExecutionPreflight>>({});
   const [drafts, setDrafts] = useState<Record<string, string | null>>({});
   const activeAttempt = useRef(0);
@@ -888,13 +1888,17 @@ function SshSection({ remote = false }: { remote?: boolean }) {
   const [connectingHost, setConnectingHost] = useState<string | null>(null);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
-  const checkedHosts = remote ? [] : hosts
+  const checkedHosts = hosts
     ?.filter((host) => {
       const test = tests[host.host] ?? host.lastTest;
       return test?.reachable && test.toolsFound;
     })
     .map((host) => host.host) ?? [];
   const [masterRunning, markMasterRunning] = useSshMasterStatuses(checkedHosts);
+  const engineHosts = useEngineHosts();
+  const engineByAlias = worstPerAlias(engineHosts ?? []);
+  const [busyHost, setBusyHost] = useState<string | null>(null);
+  const [hostError, setHostError] = useState<{ host: string; message: string } | null>(null);
 
   function connect(host: string) {
     activeAttempt.current += 1;
@@ -904,6 +1908,38 @@ function SshSection({ remote = false }: { remote?: boolean }) {
     setConnectingHost(host);
     setExpandedHosts((expanded) => ({ ...expanded, [host]: true }));
   }
+
+  // A run's Connect lands here: start that host's flow and bring its row into view.
+  useEffect(() => {
+    const take = () => {
+      const host = takeHostConnect();
+      if (!host) return;
+      connect(host);
+      requestAnimationFrame(() => document.getElementById(elementId(`ssh-host-${host}`))?.scrollIntoView({ block: "center" }));
+    };
+    take();
+    return onHostConnectRequest(take);
+  }, []);
+
+  /** Retry and Test on key hosts: one request, its error shown under the host's row. */
+  async function hostAction(host: string, action: () => Promise<void>) {
+    setBusyHost(host);
+    setHostError(null);
+    try {
+      await action();
+    } catch (error) {
+      setHostError({ host, message: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setBusyHost(null);
+    }
+  }
+
+  const retry = (host: string) => hostAction(host, async () => { await mutRetryEngineHost.runAsHeadlessPromise(workspace, host, {}); });
+
+  const test = (host: string, reference: string | null) => hostAction(host, async () => {
+    const result = await testSshExecution(host, reference?.trim() || null);
+    setTests((tests) => ({ ...tests, [host]: result }));
+  });
 
   function cancelConnect() {
     activeAttempt.current += 1;
@@ -920,17 +1956,18 @@ function SshSection({ remote = false }: { remote?: boolean }) {
     <>
       {hostsQuery.error && <p className="text-sm text-accent-red">{hostsQuery.error.message}</p>}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        {!remote && hostsQuery.data && <SshDefaultHost settings={hostsQuery.data} />}
-        <Button variant="ghost" className="ms-auto" onClick={() => setConfigOpen(true)}>
+        {hostsQuery.data && <SshDefaultHost settings={hostsQuery.data} />}
+        <Button variant="ghost" className="ms-auto" onClick={() => showSshConfigDialog(dialogs)}>
           <Settings size={14} /> {m.ssh_configure_hosts()}
         </Button>
       </div>
+      <AddSshHost />
       {hosts === null ? (
         <LoadingRow>
           <Spinner /> {m.settings_page_reading_ssh_config()}
         </LoadingRow>
       ) : hosts.length === 0 ? (
-        <p className="settings-empty mt-1 mx-0 mb-0 text-base text-subtext">{m.settings_page_no_hosts_found_in_ssh_config()}</p>
+        <p className="settings-empty mt-1 mx-0 mb-0 text-base text-subtext">{m.ssh_no_hosts()}</p>
       ) : (
         <div className="border-y border-border-variant divide-y divide-border-variant">
           {hosts.map((h) => {
@@ -945,12 +1982,19 @@ function SshSection({ remote = false }: { remote?: boolean }) {
             const containerFailed = containerTest?.container?.ready === false;
             const connectionError = hostTest?.error || containerError;
             const connecting = connectingHost === h.host;
+            const engine = engineByAlias.get(h.host);
+            // A Test run this session speaks for a connected host; trouble on the host outranks it.
+            const engineShown = !connecting && engine !== undefined && ENGINE_HOST_SHOWN.has(engine.status)
+              && !(engine.status === "live" && executionTest) ? engine : null;
+            const keyHost = engine?.class === "key" && !engine.connectRequired;
+            // Key hosts need no Connect: Retry while backing off, otherwise Test.
+            const keyAction = !keyHost || engineShown?.status === "needs_auth" ? null : engineShown?.status === "backoff" ? "retry" : "test";
             const open = expandedHosts[h.host] ?? false;
-            const hasTerminal = !remote && (connecting || Boolean(connectionError));
+            const hasTerminal = connecting || Boolean(connectionError);
             const address =
               `${h.user ? `${h.user}@` : ""}${h.hostname ?? h.host}${h.port ? `:${h.port}` : ""}`;
             return (
-              <div key={h.host}>
+              <div key={h.host} id={elementId(`ssh-host-${h.host}`)} data-ssh-host={h.host}>
                 <div
                   className="flex items-center gap-3 py-3"
                 >
@@ -960,9 +2004,11 @@ function SshSection({ remote = false }: { remote?: boolean }) {
                       <div className="mt-1 truncate text-sm text-subtext" title={address}>{address}</div>
                     </div>
                   </div>
-                  {!remote && <div className="grid flex-none grid-cols-[8.5rem_5rem] items-center gap-x-12">
+                  <div className="grid flex-none grid-cols-[8.5rem_5rem] items-center gap-x-12">
                     <div className="flex items-center gap-2 text-start">
-                      <HostTestCell test={hostTest} connecting={connecting && !connectionFailed} masterRunning={masterRunning[h.host]} containerFailed={containerFailed} />
+                      {engineShown
+                        ? <EngineHostCell host={engineShown} />
+                        : <HostTestCell test={hostTest} connecting={connecting && !connectionFailed} masterRunning={keyHost ? undefined : masterRunning[h.host]} containerFailed={containerFailed} />}
                       {hasTerminal && (
                         <button
                           type="button"
@@ -981,29 +2027,39 @@ function SshSection({ remote = false }: { remote?: boolean }) {
                         </button>
                       )}
                     </div>
-                    <Button size="small"
-                      type="button"
-                      className="justify-self-end"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (connecting && !connectionFailed) cancelConnect();
-                        else connect(h.host);
-                      }}
-                      disabled={!connecting && ((connectingHost !== null && !connectionFailed) || (reference !== null && !reference.trim()))}
-                    >
-                      {connecting
-                        ? connectionFailed
-                          ? m.app_retry()
-                          : m.settings_page_cancel()
-                        : hostTest?.reachable === false || containerFailed
-                          ? m.app_retry()
-                          : hostTest
-                            ? m.settings_reconnect()
-                            : m.settings_connect()}
-                    </Button>
-                  </div>}
+                    {keyAction ? (
+                      <Button size="small" type="button" className="justify-self-end" disabled={busyHost === h.host} onClick={() => void (keyAction === "retry" ? retry(h.host) : test(h.host, reference))}>
+                        {keyAction === "retry" ? m.app_retry() : m.settings_host_test()}
+                      </Button>
+                    ) : (
+                      <Button size="small"
+                        type="button"
+                        variant={engineShown?.status === "needs_auth" ? "primary" : "default"}
+                        className="justify-self-end"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (connecting && !connectionFailed) cancelConnect();
+                          else connect(h.host);
+                        }}
+                        disabled={!connecting && ((connectingHost !== null && !connectionFailed) || (reference !== null && !reference.trim()))}
+                      >
+                        {connecting
+                          ? connectionFailed
+                            ? m.app_retry()
+                            : m.settings_page_cancel()
+                          : engineShown?.status === "needs_auth"
+                            ? m.settings_connect()
+                            : hostTest?.reachable === false || containerFailed
+                              ? m.app_retry()
+                              : hostTest
+                                ? m.settings_reconnect()
+                                : m.settings_connect()}
+                      </Button>
+                    )}
+                  </div>
                 </div>
-                {!remote && <SshExecutionSettings host={h} connecting={connecting && !connectionFailed} reference={reference}
+                {hostError?.host === h.host && <p role="alert" className="m-0 pb-3 text-sm text-accent-red">{hostError.message}</p>}
+                <SshExecutionSettings host={h} connecting={connecting && !connectionFailed} reference={reference}
                   onChange={(value) => {
                     if (connecting) cancelConnect();
                     setDrafts((drafts) => ({ ...drafts, [h.host]: value }));
@@ -1012,7 +2068,7 @@ function SshSection({ remote = false }: { remote?: boolean }) {
                       delete next[h.host];
                       return next;
                     });
-                  }} />}
+                  }} />
                 {hasTerminal && (open || connecting) && (
                   <div className={`border-t border-t-border-variant py-3${open ? "" : " hidden"}`}>
                     {!connecting && connectionError && (
@@ -1077,11 +2133,6 @@ function SshSection({ remote = false }: { remote?: boolean }) {
           })}
         </div>
       )}
-      {configOpen && (
-        <SshConfigDialog
-          onClose={() => setConfigOpen(false)}
-        />
-      )}
     </>
   );
 }
@@ -1099,27 +2150,37 @@ function SlurmTestBadge({ test, connecting, masterRunning }: { test: SlurmPrefli
   return <Badge className="rounded-sm" variant="success">{m.settings_page_ready()}</Badge>;
 }
 
-function SlurmSection({ remote = false }: { remote?: boolean }) {
-  const saveSlurmSettingsMutation = useMutation({ mutationFn: saveSlurmSettings });
+/** Save-request fields the Slurm form shows rejections under; any other goes by Save. */
+const SLURM_FIELDS_WITH_ERRORS = ["qos", "timeLimit", "mem", "sbatchArgs"];
 
-  const settingsOptions = getSlurmSettingsQuery();
-  const settingsQuery = useQuery(settingsOptions);
+/** Not translated: an sbatch option is written the same in every language. */
+const SBATCH_OPTION_EXAMPLE = "--rsc p=1:g=1";
+
+function SlurmSection() {
+  const { id: elementId } = useContext(WorkspaceDomContext);
+
+  const workspace = useWorkspace();
+
+  const settingsQuery = useQuery(workspace.queries.getSlurmSettingsQuery());
   const settings = settingsQuery.data ?? null;
-  const setSettings = (value: React.SetStateAction<SlurmSettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const loadError = settings ? null : settingsQuery.error?.message ?? null;
   const [host, setHost] = useState("");
   const [partition, setPartition] = useState("");
   const [account, setAccount] = useState("");
+  const [qos, setQos] = useState("");
   const [timeLimit, setTimeLimit] = useState("");
+  const [cpusPerTask, setCpusPerTask] = useState("");
+  const [mem, setMem] = useState("");
+  const [sbatchArgs, setSbatchArgs] = useState("");
+  const [requestOneTask, setRequestOneTask] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
   const [test, setTest] = useState<SlurmPreflight | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [connectionAttempt, setConnectionAttempt] = useState(0);
-  const readyHost = !remote && host && test?.reachable && test.slurmFound && test.toolsFound ? [host] : [];
+  const readyHost = host && test?.reachable && test.slurmFound && test.toolsFound ? [host] : [];
   const [masterRunning, markMasterRunning] = useSshMasterStatuses(readyHost);
 
   function connect() {
@@ -1128,53 +2189,77 @@ function SlurmSection({ remote = false }: { remote?: boolean }) {
     setConnecting(true);
   }
 
-  const apply = (s: SlurmSettings) => {
-    setSettings(s);
+  const showSaved = (s: SlurmSettings) => {
     setHost(s.host ?? "");
     setPartition(s.partition ?? "");
     setAccount(s.account ?? "");
+    setQos(s.qos ?? "");
     setTimeLimit(s.timeLimit ?? "");
+    setCpusPerTask(s.cpusPerTask === null ? "" : String(s.cpusPerTask));
+    setMem(s.mem ?? "");
+    setSbatchArgs((s.sbatchArgs ?? []).join("\n"));
+    setRequestOneTask(s.requestOneTask ?? true);
   };
+  const sbatchArgList = sbatchArgs.split("\n").map((line) => line.trim()).filter(Boolean);
+  const edited = (field: string, set: (value: string) => void) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    set(e.target.value);
+    setFieldErrors(({ [field]: _, ...rest }) => rest);
+  };
+  const errorId = (field: string) => elementId(`slurm-${field}-error`);
+  const fieldError = (field: string) =>
+    fieldErrors[field] && (
+      <span id={errorId(field)} className="text-sm font-normal text-accent-red">
+        {fieldErrors[field].map((message) => <span key={message} className="block">{message}</span>)}
+      </span>
+    );
+  const describedBy = (field: string, hint?: string) => ({
+    "aria-invalid": fieldErrors[field] ? true : undefined,
+    "aria-describedby": [fieldErrors[field] && errorId(field), hint].filter(Boolean).join(" ") || undefined,
+  });
+  const matchesSaved = (s: SlurmSettings) =>
+    host === (s.host ?? "")
+    && partition.trim() === (s.partition ?? "")
+    && account.trim() === (s.account ?? "")
+    && qos.trim() === (s.qos ?? "")
+    && timeLimit.trim() === (s.timeLimit ?? "")
+    && cpusPerTask.trim() === (s.cpusPerTask === null ? "" : String(s.cpusPerTask))
+    && mem.trim() === (s.mem ?? "")
+    && sbatchArgList.join("\n") === (s.sbatchArgs ?? []).join("\n")
+    && requestOneTask === (s.requestOneTask ?? true);
+  const launchOptions = settings?.sbatchArgs !== undefined;
 
   const previousSettings = useRef<SlurmSettings | null>(null);
   useEffect(() => {
     const previous = previousSettings.current;
     previousSettings.current = settings;
-    if (settings && (!previous || (
-      host === (previous.host ?? "")
-      && partition.trim() === (previous.partition ?? "")
-      && account.trim() === (previous.account ?? "")
-      && timeLimit.trim() === (previous.timeLimit ?? "")
-    ))) {
-      setHost(settings.host ?? "");
-      setPartition(settings.partition ?? "");
-      setAccount(settings.account ?? "");
-      setTimeLimit(settings.timeLimit ?? "");
-    }
-  }, [settings, host, partition, account, timeLimit]);
+    if (settings && (!previous || matchesSaved(previous))) showSaved(settings);
+  }, [settings]);
 
-  const unchanged =
-    settings !== null &&
-    host === (settings.host ?? "") &&
-    partition.trim() === (settings.partition ?? "") &&
-    account.trim() === (settings.account ?? "") &&
-    timeLimit.trim() === (settings.timeLimit ?? "");
+  const unchanged = settings !== null && matchesSaved(settings);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (saving) return;
     setSaving(true);
     setError(null);
+    setFieldErrors({});
     try {
-      apply(
-        await saveSlurmSettingsMutation.mutateAsync({
-          host,
-          partition: partition.trim(),
-          account: account.trim(),
-          timeLimit: timeLimit.trim(),
-        }),
-      );
+      showSaved(await mutSaveSlurmSettings.runAsHeadlessPromise(workspace, {
+        host,
+        partition: partition.trim(),
+        account: account.trim(),
+        timeLimit: timeLimit.trim(),
+        // Blank means "clear it"; the API reads 0 as back-to-partition-default.
+        cpusPerTask: Number(cpusPerTask.trim()) || 0,
+        mem: mem.trim(),
+        ...(launchOptions && { qos: qos.trim(), sbatchArgs: sbatchArgList, requestOneTask }),
+      }, {}));
     } catch (err) {
+      if (err instanceof FieldErrors) {
+        setFieldErrors(err.fields);
+        if (Object.keys(err.fields).some((field) => !SLURM_FIELDS_WITH_ERRORS.includes(field))) setError(err.message);
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
@@ -1217,30 +2302,29 @@ function SlurmSection({ remote = false }: { remote?: boolean }) {
                 />
               </label>
             </div>
-            <div className="actions">
-              {!remote && (
-                <Button
-                  type="button"
-                  onClick={() => {
-                    if (connecting && !connectionFailed) {
-                      setConnectionFailed(false);
-                      setConnecting(false);
-                    } else {
-                      connect();
-                    }
-                  }}
-                  disabled={!host}
-                  title={host ? undefined : m.settings_pick_login_node()}
-                >
-                  {connecting
-                    ? connectionFailed
-                      ? m.app_retry()
-                      : m.settings_page_cancel()
-                    : test
-                      ? m.settings_reconnect()
-                      : m.settings_connect()}
-                </Button>
-              )}
+            <div className="actions flex-wrap items-center">
+              <Button
+                type="button"
+                onClick={() => {
+                  if (connecting && !connectionFailed) {
+                    setConnectionFailed(false);
+                    setConnecting(false);
+                  } else {
+                    connect();
+                  }
+                }}
+                disabled={!host}
+                aria-describedby={!host ? elementId("slurm-login-node-hint") : undefined}
+              >
+                {connecting
+                  ? connectionFailed
+                    ? m.app_retry()
+                    : m.settings_page_cancel()
+                  : test
+                    ? m.settings_reconnect()
+                    : m.settings_connect()}
+              </Button>
+              {!host && <span id={elementId("slurm-login-node-hint")} className="text-sm text-subtext">{m.settings_pick_login_node()}</span>}
               <span role="status">
                 <SlurmTestBadge
                   test={test}
@@ -1255,14 +2339,14 @@ function SlurmSection({ remote = false }: { remote?: boolean }) {
                   {m.settings_page_partition()}
                   <Input
                     type="text"
-                    list="slurm-partitions"
+                    list={elementId("slurm-partitions")}
                     value={partition}
                     onChange={(e) => setPartition(e.target.value)}
                     placeholder={m.settings_page_cluster_default()}
                     autoComplete="off"
                     spellCheck={false}
                   />
-                  <datalist id="slurm-partitions">
+                  <datalist id={elementId("slurm-partitions")}>
                     {test?.partitions.map((p) => <option key={p} value={p} />)}
                   </datalist>
                 </label>
@@ -1278,17 +2362,101 @@ function SlurmSection({ remote = false }: { remote?: boolean }) {
                   />
                 </label>
               </div>
-              <label className="mt-3 block max-w-xl">
-                {m.settings_page_time_limit()}
-                <Input
-                  type="text"
-                  value={timeLimit}
-                  onChange={(e) => setTimeLimit(e.target.value)}
-                  placeholder={m.settings_page_cluster_default_e_g_4h_30m()}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
+              <div className="row2 mt-3">
+                {launchOptions && (
+                  <label>
+                    {m.settings_slurm_qos()}
+                    <Input
+                      type="text"
+                      value={qos}
+                      onChange={edited("qos", setQos)}
+                      placeholder={m.settings_page_cluster_default()}
+                      autoComplete="off"
+                      spellCheck={false}
+                      {...describedBy("qos")}
+                    />
+                    {fieldError("qos")}
+                  </label>
+                )}
+                <label>
+                  {m.settings_page_time_limit()}
+                  <Input
+                    type="text"
+                    value={timeLimit}
+                    onChange={edited("timeLimit", setTimeLimit)}
+                    placeholder={m.settings_page_cluster_default_e_g_4h_30m()}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...describedBy("timeLimit")}
+                  />
+                  {fieldError("timeLimit")}
+                </label>
+              </div>
+              <div className="row2 mt-3">
+                <label>
+                  {m.settings_slurm_cpus_per_job()}
+                  <Input
+                    type="number"
+                    min={1}
+                    value={cpusPerTask}
+                    onChange={(e) => setCpusPerTask(e.target.value)}
+                    placeholder={m.settings_slurm_cpus_placeholder()}
+                    autoComplete="off"
+                  />
+                </label>
+                <label>
+                  {m.settings_slurm_memory()}
+                  <Input
+                    type="text"
+                    value={mem}
+                    onChange={edited("mem", setMem)}
+                    placeholder={m.settings_slurm_memory_placeholder()}
+                    autoComplete="off"
+                    spellCheck={false}
+                    {...describedBy("mem")}
+                  />
+                  {fieldError("mem")}
+                </label>
+              </div>
+              {launchOptions && (
+                <>
+                  <label className="mt-3">
+                    {m.settings_slurm_extra_options()}
+                    <Textarea
+                      className="font-mono"
+                      rows={Math.max(2, sbatchArgs.split("\n").length)}
+                      value={sbatchArgs}
+                      onChange={edited("sbatchArgs", setSbatchArgs)}
+                      placeholder={SBATCH_OPTION_EXAMPLE}
+                      autoComplete="off"
+                      spellCheck={false}
+                      {...describedBy("sbatchArgs", elementId("slurm-sbatch-options-hint"))}
+                    />
+                    {fieldError("sbatchArgs")}
+                    <span id={elementId("slurm-sbatch-options-hint")} className="text-sm font-normal text-subtext">
+                      {m.settings_slurm_sbatch_options_hint({ directive: ltr("#SBATCH") })}
+                    </span>
+                  </label>
+                  <div className="mt-3 flex items-center justify-between gap-6">
+                    <div className="flex flex-col gap-1">
+                      <span id={elementId("slurm-one-task")} className="font-medium">{m.settings_slurm_one_task()}</span>
+                      <span id={elementId("slurm-one-task-hint")} className="text-sm text-subtext">
+                        {m.settings_slurm_one_task_hint({ option: ltr("--ntasks=1") })}
+                      </span>
+                    </div>
+                    <Switch
+                      type="button"
+                      checked={requestOneTask}
+                      aria-labelledby={elementId("slurm-one-task")}
+                      aria-describedby={elementId("slurm-one-task-hint")}
+                      onClick={() => {
+                        setRequestOneTask(!requestOneTask);
+                        setFieldErrors(({ sbatchArgs: _, ...rest }) => rest);
+                      }}
+                    />
+                  </div>
+                </>
+              )}
             </div>
             {error && <div className="error">{error}</div>}
             <div className="actions">
@@ -1297,7 +2465,7 @@ function SlurmSection({ remote = false }: { remote?: boolean }) {
               </Button>
             </div>
           </form>
-          {!remote && connecting && (
+          {connecting && (
             <SshConnectTerminal
               key={connectionAttempt}
               host={host}
@@ -1357,13 +2525,16 @@ function SgeTestBadge({ test, connecting, masterRunning }: { test: SgePreflight 
 }
 
 function SgeSection({ remote = false }: { remote?: boolean }) {
-  const saveSgeSettingsMutation = useMutation({ mutationFn: saveSgeSettings });
+  const { getSgeSettingsQuery } = useWorkspace().queries;
+  const api = useWorkspace().api;
+  const workspace = useWorkspace();
+  const saveSgeSettingsMutation = useMutation({ mutationFn: api.saveSgeSettings });
 
   const settingsOptions = getSgeSettingsQuery();
   const settingsQuery = useQuery(settingsOptions);
   const settings = settingsQuery.data ?? null;
   const setSettings = (value: React.SetStateAction<SgeSettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
+    workspace.setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
   };
   const loadError = settings ? null : settingsQuery.error?.message ?? null;
   const [host, setHost] = useState("");
@@ -1517,7 +2688,7 @@ function SgeSection({ remote = false }: { remote?: boolean }) {
                     }
                   }}
                   disabled={!host}
-                  title={host ? undefined : m.settings_pick_login_node()}
+                  aria-label={m.settings_pick_login_node()}
                 >
                   {connecting
                     ? connectionFailed
@@ -1672,25 +2843,17 @@ function SgeSection({ remote = false }: { remote?: boolean }) {
 }
 
 function RaySection() {
-  const saveRaySettingsMutation = useMutation({ mutationFn: saveRaySettings });
+  const workspace = useWorkspace();
+  const { rayPreflight } = workspace.api;
 
-  const settingsOptions = getRaySettingsQuery();
-  const settingsQuery = useQuery(settingsOptions);
+  const settingsQuery = useQuery(workspace.queries.getRaySettingsQuery());
   const settings = settingsQuery.data ?? null;
-  const setSettings = (value: React.SetStateAction<RaySettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const loadError = settings ? null : settingsQuery.error?.message ?? null;
   const [address, setAddress] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<"testing" | RayPreflight | null>(null);
   const preflight = test !== null && test !== "testing" ? test : null;
-
-  const apply = (s: RaySettings) => {
-    setSettings(s);
-    setAddress(s.address ?? "");
-  };
 
   const previousSettings = useRef<RaySettings | null>(null);
   useEffect(() => {
@@ -1709,7 +2872,8 @@ function RaySection() {
     setSaving(true);
     setError(null);
     try {
-      apply(await saveRaySettingsMutation.mutateAsync({ address }));
+      const saved = await mutSaveRaySettings.runAsHeadlessPromise(workspace, { address }, {});
+      setAddress(saved.address ?? "");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1773,7 +2937,7 @@ function RaySection() {
               >
                 {m.settings_page_test_connection()}
               </Button>
-              <RayTestBadge test={test} />
+              <PreflightBadge test={test} />
             </div>
             {preflight?.reachable && preflight.rayVersion && (
               <p className="m-0 text-sm text-subtext">
@@ -1787,35 +2951,37 @@ function RaySection() {
   );
 }
 
-function RayTestBadge({ test }: { test: "testing" | RayPreflight | null }) {
+function PreflightBadge({ test }: { test: "testing" | { reachable: boolean } | null }) {
   if (test === null) return null;
   if (test === "testing") return <Badge>{m.settings_page_testing()}</Badge>;
   if (test.reachable) return <Badge variant="success">{m.settings_page_reachable()}</Badge>;
   return <Badge variant="error">{m.settings_page_failed()}</Badge>;
 }
 
-// --- compute (local) --------------------------------------------------------------
-
-function localMachineSummary(hw: LocalMachine) {
-  const processor = hw.chip ?? `${hw.os}/${hw.arch}`;
-  const memory = hw.memBytes === null ? null : fmtBytes(hw.memBytes);
-  const gpu = hw.gpus.length === 0 ? null : m.settings_gpu_count({ count: hw.gpus.length });
-  return [processor, hw.cpuCount > 0 ? m.settings_cpu_cores({ count: hw.cpuCount }) : null, memory, gpu]
-    .filter(Boolean)
-    .join(" · ");
-}
-
 // --- compute (openresearch) ---------------------------------------------------------
 
 function OpenResearchSection({ remote }: { remote: boolean }) {
+  const { getOpenResearchSettingsQuery } = useWorkspace().queries;
+
   const settingsQuery = useQuery(getOpenResearchSettingsQuery());
+  const { owner } = useMachines();
+  const { useOpenResearchAccount, useAlphaXivFolders } = owner.queries;
+  const openSignIn = useSignIn();
+  const accountQuery = useOpenResearchAccount();
+  // A remote workspace's settings come from the remote host but its account from this machine; don't pair them.
+  const account = remote ? undefined : accountQuery.data;
+  const accountFailed = !remote && accountQuery.isError;
+  const folders = useAlphaXivFolders();
+  const alphaXivStatus = folders.isSuccess ? m.library_connected() : folders.error instanceof AlphaXivNotConnectedError ? m.library_not_connected() : null;
+  const [editProfileBefore, editProfileAfter] = m.settings_openresearch_edit_profile({ settings: "\0" }).split("\0");
+  const accountError = remote ? null : accountErrorMessage(accountQuery.error);
   const s = settingsQuery.data;
+  const signedOut = account && !account.loggedIn;
+  const expired = signedOut && s?.loggedIn;
   const loadError = settingsQuery.error?.message;
   const busy = settingsQuery.isFetching;
-  const [loginAttempt, setLoginAttempt] = useState(0);
-  const [terminalLogin, setTerminalLogin] = useState(true);
-  const [signingIn, setSigningIn] = useState(false);
-  const refresh = () => settingsQuery.refetch();
+  const refresh = () => { void accountQuery.refetch(); return settingsQuery.refetch(); };
+  const { dialogs } = useWorkspace();
 
   return (
     <>
@@ -1826,9 +2992,11 @@ function OpenResearchSection({ remote }: { remote: boolean }) {
           <div className={COMPUTE_DETAILS_CLASS_NAME}>
             <span className="k">{m.settings_page_status()}</span>
             <span className="v">
-              {(!s && busy) || signingIn ? (
-                <Badge className="gap-1.5" role="status"><Spinner />{signingIn ? m.settings_openresearch_setting_up() : m.common_checking()}</Badge>
-              ) : loadError ? (
+              {!s && busy ? (
+                <Badge className="gap-1.5" role="status"><Spinner />{m.common_checking()}</Badge>
+              ) : signedOut ? (
+                <Badge variant="warning">{m.settings_page_not_signed_in()}</Badge>
+              ) : loadError || s?.error || accountFailed ? (
                 <Badge variant="warning">{m.settings_page_unable_to_verify()}</Badge>
               ) : !s ? null : !s.loggedIn ? (
                 <Badge variant="warning">{m.settings_page_not_signed_in()}</Badge>
@@ -1840,11 +3008,27 @@ function OpenResearchSection({ remote }: { remote: boolean }) {
                 <Badge variant="warning">{m.settings_page_not_configured()}</Badge>
               )}
             </span>
-            <span className="k">{m.settings_page_orgs()}</span>
-            <span className="v">{s?.loggedIn && s.orgs.length > 0 ? s.orgs.join(", ") : "—"}</span>
+            {s?.loggedIn && !signedOut && <>
+              {!remote && !accountFailed && <>
+              <span className="k self-start">{account?.user?.alphaxivUrl ? m.settings_openresearch_alphaxiv_account() : m.settings_page_account()}</span>
+              <span className="v">
+                {accountQuery.isLoading ? m.common_checking() : <><OpenResearchAccount user={account?.user ?? null} />{alphaXivStatus && <span className="basis-full text-sm text-subtext">{alphaXivStatus}</span>}{account?.user?.alphaxivUrl && <span className="basis-full text-sm text-subtext">{editProfileBefore}<a className="text-text underline" href={new URL("/settings", account.user.alphaxivUrl).href} target="_blank" rel="noreferrer">{m.settings_openresearch_alphaxiv_settings()}</a>{editProfileAfter}</span>}</>}
+              </span>
+              </>}
+              <span className="k self-start">{m.settings_openresearch_organizations()}</span>
+              <div className="v">
+                {s.organizations == null ? "—" : s.organizations.length === 0 ? m.settings_openresearch_no_orgs() : <ul className="m-0 list-none p-0 space-y-2">
+                  {s.organizations.map((org) => <li key={org.id} className="min-w-0">
+                    <div dir="auto">{org.name}{account?.user?.id === org.createdBy && <span className="text-sm text-subtext"> · {m.settings_openresearch_owner()}</span>}</div>
+                    {s.organizations && s.organizations.length > 1 && <code className="text-sm text-subtext break-all">{org.id}</code>}
+                  </li>)}
+                </ul>}
+                {s.organizations && s.organizations.length > 0 && <p className="basis-full m-0 text-sm text-subtext">{s.organizations.length === 1 ? m.settings_openresearch_one_org() : m.settings_openresearch_choose_org()}</p>}
+              </div>
+            </>}
             <span className="k">{m.settings_page_ssh_key()}</span>
             <span className="v">
-              {!s?.loggedIn ? "—" : s.sshKeyStatus === "matched" ? (
+              {!s?.loggedIn || signedOut ? "—" : s.sshKeyStatus === "matched" ? (
                 <Badge variant="success">{m.settings_page_on_this_computer()}</Badge>
               ) : s.sshKeyStatus === "no_local_match" ? (
                 <Badge variant="warning">{m.settings_page_not_on_this_computer()}</Badge>
@@ -1860,21 +3044,7 @@ function OpenResearchSection({ remote }: { remote: boolean }) {
               {m.settings_login_help({ command: ltr("orx login") })}
             </p>
           )}
-          {!remote && loginAttempt > 0 && (
-            <OpenResearchSetupTerminal
-              key={loginAttempt}
-              login={terminalLogin}
-              onComplete={() => {
-                setSigningIn(false);
-                setLoginAttempt(0);
-                void refresh();
-              }}
-              onError={(error) => {
-                setSigningIn(false);
-                showAlert(error, "error");
-              }}
-            />
-          )}
+          {!remote && !signedOut && s?.sshKeyToAdd && <OpenResearchSshKey sshKey={s.sshKeyToAdd} />}
           {remote && s?.loggedIn && s.sshKeyStatus === "none_registered" &&
             (s.sshKeyPath ? (
               <p dir="auto" className={SETTINGS_NOTE_CLASS_NAME}>
@@ -1899,20 +3069,18 @@ function OpenResearchSection({ remote }: { remote: boolean }) {
                 <code>ssh-keygen -t ed25519</code>.
               </p>
             ))}
-          {!busy && (loadError || s?.error) && <p dir="auto" className="mt-4 mb-0 text-sm text-accent-red whitespace-pre-wrap break-words">{loadError || s?.error}</p>}
+          {!busy && (expired || accountError || loadError || s?.error) && <p role="status" dir="auto" className="mt-4 mb-0 text-sm text-accent-red whitespace-pre-wrap break-words">{expired ? m.account_sign_in_expired() : accountError || loadError || s?.error}</p>}
         </>
       )}
-      <div className="mt-4 flex justify-end gap-2">
-        <Button onClick={() => void refresh()} disabled={busy || signingIn}>
-          <RefreshCw size={13} /> {busy ? m.common_checking() : m.settings_check_again()}
+      <div className="mt-4 flex flex-wrap justify-end gap-2">
+        {(account?.apiUrl || s?.apiUrl) && <ButtonLink href={`${(account?.apiUrl || s?.apiUrl || "").replace(/\/$/, "")}/auth/login`} target="_blank" rel="noreferrer">{m.settings_openresearch_dashboard()} <ExternalLink size={14} /></ButtonLink>}
+        {!remote && !signedOut && (account?.loggedIn || s?.loggedIn) && <Button disabled={busy} onClick={() => confirmOpenResearchSignOut(dialogs, () => mutSignOutOpenResearch.runAsHeadlessPromise(owner, {}))}>{m.settings_openresearch_sign_out()}</Button>}
+        <Button onClick={() => void refresh()} disabled={busy}>
+          <RefreshCw size={14} /> {busy ? m.common_checking() : m.settings_check_again()}
         </Button>
-        {!remote && s && (!s.loggedIn || s.sshKeyStatus !== "matched") && (
-          <Button variant="primary" disabled={busy || signingIn} onClick={() => {
-            setTerminalLogin(!s.loggedIn);
-            setSigningIn(true);
-            setLoginAttempt((attempt) => attempt + 1);
-          }}>
-            {signingIn ? <Spinner /> : <SquareTerminal size={13} />} {s.loggedIn ? m.settings_setup_ssh_key() : m.settings_sign_in()}
+        {!remote && s && signedOut && (
+          <Button variant="primary" disabled={busy} onClick={(event) => openSignIn(false, event.currentTarget)}>
+            {m.account_sign_in_alphaxiv()}
           </Button>
         )}
       </div>
@@ -1932,6 +3100,7 @@ const TARGET_CARD_DESCRIPTIONS: Record<ComputeTargetId, () => string> = {
   slurm: m.compute_description_slurm,
   sge: m.compute_description_sge,
   ray: m.compute_description_ray,
+  vercel: m.compute_description_vercel,
   openresearch: m.compute_description_openresearch,
 };
 
@@ -1946,24 +3115,34 @@ const TARGET_KIND: Record<ComputeTargetId, string> = {
   slurm: "slurm_job",
   sge: "sge_job",
   ray: "ray_job",
+  vercel: "vercel_job",
   openresearch: "openresearch_job",
 };
 
 /** Backends whose launches take --flavor; mirrors the server's validation. */
-const FLAVORED_TARGETS: ComputeTargetId[] = ["hf", "modal", "slurm", "sge", "ray", "openresearch"];
+const FLAVORED_TARGETS: ComputeTargetId[] = [
+  "hf",
+  "modal",
+  "slurm",
+  "sge",
+  "ray",
+  "vercel",
+  "openresearch",
+];
 /** Of those, the ones where a launch *requires* a flavor. */
 const FLAVOR_REQUIRED: ComputeTargetId[] = ["hf", "modal", "openresearch"];
 
 const FLAVOR_SUGGESTIONS: Partial<Record<ComputeTargetId, string[]>> = {
   hf: ["cpu-basic", "t4-small", "a10g-small", "a10g-large", "a100-large", "h100", "h200"],
   modal: ["cpu", "t4", "l4", "a10g", "a100", "a100-80gb", "l40s", "h100", "h100:2"],
-  slurm: ["gpu", "h100:1", "h100:2", "a100:4"],
+  slurm: ["cpu", "gpu", "h100:1", "h100:2", "a100:4"],
   sge: ["L40S:1", "A100:1", "A100:2", "V100:2", "cpu"],
   ray: ["cpu", "cpu:2", "gpu", "gpu:1", "gpu:1,cpu:4", "gpu:1,mem:8GiB"],
+  vercel: ["cpu", "cpu-1", "cpu-4", "cpu-8", "cpu-16", "cpu-32"],
   openresearch: ["h100_sxm", "h100_sxm:2", "cpu5c", "cpu5g", "cpu5m"],
 };
 
-const QUICK_SETUP_TARGETS: ComputeTargetId[] = ["tinker", "hf", "modal", "ray", "k8s"];
+const QUICK_SETUP_TARGETS: ComputeTargetId[] = ["tinker", "hf", "modal", "ray", "k8s", "vercel"];
 
 const TARGET_USAGE: Partial<Record<ComputeTargetId, () => string>> = {
   tinker: m.compute_usage_tinker,
@@ -1974,47 +3153,148 @@ const TARGET_USAGE: Partial<Record<ComputeTargetId, () => string>> = {
 
 const CUSTOM_FLAVOR_ID = "__custom__";
 
-function isCustomFlavor(backend: ComputeTargetId, flavor: string) {
-  return Boolean(flavor && !(FLAVOR_SUGGESTIONS[backend] ?? []).includes(flavor));
+function isCustomFlavor(backend: string, flavor: string) {
+  return Boolean(flavor && !(FLAVOR_SUGGESTIONS[backend as ComputeTargetId] ?? []).includes(flavor));
 }
 
-function DefaultDestinationEditor({
+function machineDefault(settings: ComputeSettings): ComputeDefault {
+  return {
+    backend: settings.configuredDefaultBackend ?? settings.defaultBackend ?? "local",
+    flavor: settings.configuredDefaultFlavor ?? settings.defaultFlavor,
+  };
+}
+
+function computeLabel(target: ComputeDefault) {
+  const destination = TARGET_LABELS[target.backend]();
+  return target.flavor ? `${destination} · ${target.flavor}` : destination;
+}
+
+/** A project setting that follows the default until the project sets its own. */
+function ProjectSettingRow({
+  title,
+  own,
+  defaultValue,
+  onReset,
+  children,
+}: {
+  title: string;
+  own: boolean;
+  /** How the default reads, for the line under an overridden setting. */
+  defaultValue: string;
+  onReset: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "items-start")}>
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <span dir="auto" className="project-default-title text-base font-medium">{title}</span>
+          {own && <Badge size="small">{m.project_setting_changed()}</Badge>}
+        </div>
+        <p>
+          {own ? m.project_setting_default_is({ value: defaultValue }) : m.project_setting_uses_default()}
+        </p>
+        {own && (
+          <Button type="button" variant="ghost" size="small" className="mt-2 -ms-2" onClick={onReset}>
+            <RotateCcw size={12} />{m.project_setting_reset()}
+          </Button>
+        )}
+      </div>
+      <div className="flex min-w-0 shrink-0 justify-end">{children}</div>
+    </div>
+  );
+}
+
+function ProjectComputeDefault({ settings, project, title }: { settings: ComputeSettings; project: Project; title: string }) {
+  const workspace = useWorkspace();
+  const own = settings.projectDefault ?? null;
+  const fallback = machineDefault(settings);
+  const save = (compute: ComputeDefault | null) =>
+    mutUpdateProjectSettings.runAsHeadlessPromise(workspace, project.id, { compute }, {});
+  return (
+    <ProjectSettingRow title={title} own={own !== null} defaultValue={computeLabel(fallback)} onReset={() => void save(null).catch(showSaveError)}>
+      <DestinationPicker settings={settings} value={own} fallback={fallback} label={title} onSave={save} />
+    </ProjectSettingRow>
+  );
+}
+
+function showSaveError(error: unknown) {
+  showAlert(error instanceof Error ? error.message : String(error), "error");
+}
+
+/** Where new runs go: the project's own default when one is open, then the one for all projects. */
+function DefaultComputeSection({ settings, project }: { settings: ComputeSettings; project: Project | null }) {
+  const workspace = useWorkspace();
+  const saveMachine = (target: ComputeDefault | null) =>
+    mutSetComputeDefault.runAsHeadlessPromise(workspace, { backend: target?.backend ?? null, flavor: target?.flavor ?? null }, {});
+  return (
+    <section className="mb-8">
+      <h2 className="mt-0 mx-0 mb-2 text-lg">{m.settings_page_default_destination()}</h2>
+      <div className={SETTINGS_CARD_CLASS_NAME}>
+        {project && <ProjectComputeDefault settings={settings} project={project} title={project.name} />}
+        <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "items-start")}>
+          <div className="min-w-0">
+            <div className="project-default-title text-base font-medium">{m.settings_compute_all_projects()}</div>
+            <p>{m.settings_compute_all_projects_note()}</p>
+          </div>
+          <div className="flex min-w-0 shrink-0 justify-end">
+            <DestinationPicker settings={settings} value={machineDefault(settings)} label={m.settings_compute_all_projects()} onSave={saveMachine} />
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const DEFAULT_TARGET_ID = "__default__";
+
+/**
+ * Picks a default compute target. With `fallback`, the first choice follows it and
+ * saves as `null`; `value` is null while it does.
+ */
+function DestinationPicker({
   settings,
-  projectId,
-  onSaved,
+  value,
+  fallback,
+  label,
+  onSave,
 }: {
   settings: ComputeSettings;
-  projectId?: string;
-  onSaved: (settings: ComputeSettings) => void;
+  value: ComputeDefault | null;
+  fallback?: ComputeDefault;
+  label: string;
+  onSave: (target: ComputeDefault | null) => Promise<unknown>;
 }) {
-  const setComputeDefaultMutation = useMutation({ mutationFn: setComputeDefault });
-
-  const savedBackend = settings.configuredDefaultBackend ?? settings.defaultBackend ?? "local";
-  const savedFlavor = settings.defaultFlavor ?? "";
+  const savedBackend: ComputeTargetId | typeof DEFAULT_TARGET_ID = value?.backend ?? DEFAULT_TARGET_ID;
+  const savedFlavor = value?.flavor ?? "";
   const [backend, setBackend] = useState(savedBackend);
   const [flavor, setFlavor] = useState(savedFlavor);
   const [customFlavor, setCustomFlavor] = useState(isCustomFlavor(savedBackend, savedFlavor));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const target = settings.targets.find((candidate) => candidate.id === backend);
-  const choices = settings.targets.filter(
-    (candidate) => candidate.configured || candidate.id === savedBackend,
-  );
-  const flavored = FLAVORED_TARGETS.includes(backend);
-  const flavorRequired = FLAVOR_REQUIRED.includes(backend);
-  const flavorSuggestions = FLAVOR_SUGGESTIONS[backend] ?? [];
+  const targetChoices = settings.targets
+    .filter((candidate) => candidate.configured || candidate.id === savedBackend)
+    .map((choice) => ({ id: choice.id, label: TARGET_LABELS[choice.id]() }));
+  const choices = fallback
+    ? [{ id: DEFAULT_TARGET_ID, label: m.project_setting_default_choice({ value: computeLabel(fallback) }) }, ...targetChoices]
+    : targetChoices;
+  const picked = backend === DEFAULT_TARGET_ID ? null : backend;
+  const flavored = picked !== null && FLAVORED_TARGETS.includes(picked);
+  const flavorRequired = picked !== null && FLAVOR_REQUIRED.includes(picked);
+  const flavorSuggestions = picked ? FLAVOR_SUGGESTIONS[picked] ?? [] : [];
   const unchanged =
     backend === savedBackend && (!flavored || flavor.trim() === savedFlavor);
-  const destination = TARGET_LABELS[backend]();
-  const usage = TARGET_USAGE[backend];
+  const destination = picked ? TARGET_LABELS[picked]() : "";
+  const usage = picked ? TARGET_USAGE[picked] : undefined;
   const helperText =
     saving
       ? m.settings_updating_default_destination()
       : flavorRequired && !flavor.trim()
-        ? m.settings_choose_flavor_for_runs({ destination })
+        ? m.settings_flavor_unsaved({ destination })
         : backend === "ssh"
           ? m.settings_new_runs_use_ssh()
-          : m.settings_new_runs_use_destination({ destination });
+          : null;
 
   useEffect(() => {
     setBackend(savedBackend);
@@ -2022,19 +3302,16 @@ function DefaultDestinationEditor({
     setCustomFlavor(isCustomFlavor(savedBackend, savedFlavor));
   }, [savedBackend, savedFlavor]);
 
-  async function save(nextBackend: ComputeTargetId, nextFlavor: string) {
-    const nextFlavored = FLAVORED_TARGETS.includes(nextBackend);
-    if (saving || (FLAVOR_REQUIRED.includes(nextBackend) && !nextFlavor.trim())) return;
+  async function save(nextBackend: ComputeTargetId | typeof DEFAULT_TARGET_ID, nextFlavor: string) {
+    if (saving) return;
+    const target = nextBackend === DEFAULT_TARGET_ID
+      ? null
+      : { backend: nextBackend, flavor: FLAVORED_TARGETS.includes(nextBackend) ? nextFlavor.trim() || null : null };
+    if (target && FLAVOR_REQUIRED.includes(target.backend) && !target.flavor) return;
     setSaving(true);
     setError(null);
     try {
-      onSaved(
-        await setComputeDefaultMutation.mutateAsync({
-          backend: nextBackend,
-          flavor: nextFlavored ? nextFlavor.trim() || null : null,
-          projectId,
-        }),
-      );
+      await onSave(target);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBackend(savedBackend);
@@ -2046,6 +3323,13 @@ function DefaultDestinationEditor({
   }
 
   function changeBackend(id: string) {
+    if (id === DEFAULT_TARGET_ID) {
+      setBackend(DEFAULT_TARGET_ID);
+      setFlavor("");
+      setCustomFlavor(false);
+      if (savedBackend !== DEFAULT_TARGET_ID) void save(DEFAULT_TARGET_ID, "");
+      return;
+    }
     const next = settings.targets.find((candidate) => candidate.id === id);
     if (!next) return;
     setBackend(next.id);
@@ -2066,28 +3350,25 @@ function DefaultDestinationEditor({
   }
 
   return (
-    <section className="mb-8">
-      <h2 className="mt-0 mx-0 mb-2 text-lg">{m.settings_page_default_destination()}</h2>
+    <div className="w-72 max-w-full">
       <div>
         <form
-          className="grid grid-cols-[minmax(12rem,18rem)_minmax(12rem,18rem)] items-start gap-3"
+          aria-label={label}
+          className="flex flex-col gap-2"
           onSubmit={(event) => {
             event.preventDefault();
             if (!unchanged) void save(backend, flavor);
           }}
         >
           <OptionPicker
-            choices={choices.map((choice) => ({
-              id: choice.id,
-              label: TARGET_LABELS[choice.id](),
-            }))}
+            choices={choices}
             value={backend}
             variant="field"
             dropDown
             disabled={saving}
             renderIcon={(choice) => {
-              const target = settings.targets.find((candidate) => candidate.id === choice.id);
-              return target ? <BackendLogo kind={TARGET_KIND[target.id]} size={16} /> : null;
+              const id = choice.id === DEFAULT_TARGET_ID ? fallback?.backend : choice.id;
+              return id ? <BackendLogo kind={TARGET_KIND[id as ComputeTargetId]} size={16} /> : null;
             }}
             onSelect={changeBackend}
           />
@@ -2096,7 +3377,7 @@ function DefaultDestinationEditor({
               {customFlavor ? (
                 <div className="relative">
                   <input
-                    className="h-9 w-full rounded-md border border-border bg-background py-0 pe-10 ps-3 font-sans text-sm text-text outline-none focus:border-text"
+                    className="h-9 w-full rounded-md border border-border bg-background py-0 pe-10 ps-3 font-sans text-sm text-text outline-none focus:border-focus-border focus:ring-3 focus:ring-focus-ring"
                     type="text"
                     value={flavor}
                     onChange={(event) => setFlavor(event.target.value)}
@@ -2160,9 +3441,9 @@ function DefaultDestinationEditor({
           </p>
         )}
       </div>
-      <p className="mt-2 mb-0 text-sm leading-relaxed text-subtext">{helperText}</p>
+      {helperText && <p className="mt-2 mb-0 text-sm leading-relaxed text-subtext">{helperText}</p>}
       {usage && <p className="mt-1 mb-0 text-sm leading-relaxed text-subtext">{usage()}</p>}
-    </section>
+    </div>
   );
 }
 
@@ -2170,19 +3451,24 @@ function TargetTile({
   target,
   isDefault,
   summary,
+  attention,
   onOpen,
   onOpenEnvironment,
 }: {
   target: ComputeTargetSummary;
   isDefault: boolean;
   summary?: string;
+  /** A problem on this target that needs the user, such as a host waiting for Connect. */
+  attention?: string;
   onOpen?: () => void;
   onOpenEnvironment: () => void;
 }) {
-  const summaryId = `compute-${target.id}-summary`;
+  const { id: elementId } = useContext(WorkspaceDomContext);
+
+  const summaryId = elementId(`compute-${target.id}-summary`);
   const setupLabel = target.unverified
     ? m.settings_check_setup()
-    : target.id === "openresearch"
+    : target.id === "openresearch" && !target.signedIn
       ? m.settings_sign_in()
       : target.id === "ray"
         ? m.settings_connect()
@@ -2190,12 +3476,12 @@ function TargetTile({
 
   return (
     <div
-      className={`group relative flex min-h-41 w-full flex-col items-start rounded-lg border border-border bg-background p-5 text-start font-sans ${onOpen && target.enabled ? "transition-colors duration-120 ease-standard hover:border-text hover:bg-surface" : ""} ${!target.enabled ? "opacity-52" : ""}`}
+      className={`group relative flex min-h-41 w-full flex-col items-start rounded-lg border border-border bg-background p-5 text-start font-sans ${onOpen && target.enabled ? "transition-colors duration-120 ease-standard hover:border-border-hover-strong hover:bg-surface" : ""} ${!target.enabled ? "opacity-52" : ""}`}
     >
       {onOpen && (
         <button
           type="button"
-          className="absolute inset-0 z-10 rounded-lg focus-visible:outline-2 focus-visible:outline-text focus-visible:outline-offset-2 disabled:cursor-default"
+          className="absolute inset-0 z-10 rounded-lg focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:cursor-default"
           onClick={onOpen}
           disabled={!target.enabled}
           aria-label={TARGET_LABELS[target.id]()}
@@ -2216,7 +3502,7 @@ function TargetTile({
             {target.id === "tinker" ? m.settings_key_from() : m.settings_token_from()}{" "}
             <button
               type="button"
-              className="relative z-20 text-primary underline-offset-2 hover:text-primary-hover hover:underline"
+              className="relative z-20 text-accent-blue-strong underline-offset-2 hover:underline"
               onClick={onOpenEnvironment}
             >
               {m.settings_environment_tab()}
@@ -2224,8 +3510,9 @@ function TargetTile({
           </>
         ) : summary ?? target.summary}
       </span>
+      {attention && <span className="mt-1 text-xs font-medium text-accent-amber">{attention}</span>}
       <span className="mt-auto flex w-full items-center justify-between gap-3 pt-3 text-sm">
-        <span className={isDefault ? "font-medium text-primary" : "text-subtext"}>
+        <span className={isDefault ? "font-medium text-text" : "text-subtext"}>
           {isDefault
             ? m.settings_page_default_808d7dc()
             : target.configured
@@ -2269,17 +3556,17 @@ function BackendDetailPage({
           <span className="flex h-10 w-10 flex-none items-center justify-center">
             <BackendLogo kind={TARGET_KIND[target.id]} size={36} />
           </span>
-          <h1 className="m-0 min-w-0 text-2xl">{TARGET_LABELS[target.id]()}</h1>
+          <h2 className="m-0 min-w-0 text-2xl">{TARGET_LABELS[target.id]()}</h2>
         </div>
         {isDefault && (
-          <Badge className="flex-none border-primary bg-primary-subtle text-primary">
+          <Badge className="flex-none">
             {m.settings_page_default_808d7dc()}
           </Badge>
         )}
       </div>
       <div className="mt-6 font-sans text-base text-text [&_.settings-card]:mb-0 [&_.settings-form]:mt-6 [&_.settings-form]:border-t-0 [&_.settings-form]:pt-0 [&>.settings-form:first-child]:mt-0 [&>div:first-child]:border-t-0">
-        {target.id === "ssh" && <SshSection remote={remote} />}
-        {target.id === "slurm" && <SlurmSection remote={remote} />}
+        {target.id === "ssh" && <SshSection />}
+        {target.id === "slurm" && <SlurmSection />}
         {target.id === "sge" && <SgeSection remote={remote} />}
         {target.id === "openresearch" && <OpenResearchSection remote={remote} />}
       </div>
@@ -2287,57 +3574,44 @@ function BackendDetailPage({
   );
 }
 
-function QuickSetupDialog({ target, remote, onClose }: { target: ComputeTargetSummary; remote: boolean; onClose: () => void }) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
+function QuickSetupDialog({ targetId, projectId, remote, cancel, isDisabled, onEditState }: DialogContentProps<void> & {
+  targetId: ComputeTargetId;
+  projectId: string | undefined;
+  remote: boolean;
+  onEditState: (state: { dirty: boolean; saving: boolean }) => void;
+}) {
+  const { getComputeSettingsQuery } = useWorkspace().queries;
+
+  const { data: settings } = useQuery(getComputeSettingsQuery(projectId));
+  const target = settings?.targets.find((item) => item.id === targetId);
   const [editState, setEditState] = useState({ dirty: false, saving: false });
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, []);
+  const updateEditState = useCallback((state: { dirty: boolean; saving: boolean }) => {
+    setEditState(state);
+    onEditState(state);
+  }, [onEditState]);
 
-  const close = () => {
-    if (editState.saving) return;
-    if (editState.dirty && !window.confirm(m.settings_k8s_discard_changes())) return;
-    onClose();
-  };
-
-  return (
-    <dialog
-      ref={dialogRef}
-      className="m-auto w-140 max-w-[calc(100vw_-_40px)] max-h-[calc(100vh_-_40px)] overflow-y-auto rounded-xl border border-border bg-background p-5 text-text shadow-modal backdrop:bg-modal-backdrop-light"
-      aria-labelledby="compute-quick-setup-title"
-      // Escape on keydown (not just cancel) so a declined discard confirm can't be
-      // force-closed by the close watcher; an open OptionPicker swallows it first.
-      onKeyDown={(event) => {
-        if (event.key !== "Escape") return;
-        event.preventDefault();
-        close();
-      }}
-      onCancel={(event) => {
-        event.preventDefault();
-        close();
-      }}
-    >
+  return <DialogContent className="w-140 max-h-[calc(100vh_-_40px)] overflow-y-auto p-5">
       <div className="mb-5 flex items-center justify-between gap-4">
         <div className="flex min-w-0 items-center gap-3">
-          <BackendLogo kind={TARGET_KIND[target.id]} size={32} />
-          <h2 id="compute-quick-setup-title" className="m-0 text-xl font-medium text-text">
-            {TARGET_LABELS[target.id]()}
-          </h2>
+          <BackendLogo kind={TARGET_KIND[targetId]} size={32} />
+          <DialogTitle>
+            {TARGET_LABELS[targetId]()}
+          </DialogTitle>
         </div>
-        <IconButton title={m.app_close_panel()} aria-label={m.app_close_panel()} onClick={close} disabled={editState.saving}>
-          <X size={14} />
-        </IconButton>
+        <Tooltip interactive content={m.app_close_panel()}>
+          <IconButton aria-label={m.app_close_panel()} onClick={cancel} disabled={isDisabled || editState.saving}>
+            <X size={14} />
+          </IconButton>
+        </Tooltip>
       </div>
-      {target.id === "tinker" && <TinkerSection target={target} />}
-      {target.id === "hf" && <HfSection remote={remote} />}
-      {target.id === "modal" && <ModalSection />}
-      {target.id === "ray" && <RaySection />}
-      {target.id === "k8s" && <K8sSection onEditState={setEditState} />}
-    </dialog>
-  );
+      {targetId === "tinker" && target && <TinkerSection target={target} />}
+      {targetId === "hf" && <HfSection remote={remote} />}
+      {targetId === "modal" && <ModalSection />}
+      {targetId === "ray" && <RaySection />}
+      {targetId === "k8s" && <K8sSection onEditState={updateEditState} />}
+      {targetId === "vercel" && <VercelSection />}
+    </DialogContent>;
 }
 
 function ComputeTab({
@@ -2351,29 +3625,29 @@ function ComputeTab({
   onOpenEnvironment: () => void;
   remote: boolean;
 }) {
-  const settingsOptions = getComputeSettingsQuery(project?.id);
-  const settingsQuery = useQuery(settingsOptions);
+  const { getLocalMachineQuery, getComputeSettingsQuery, useEngineHosts } = useWorkspace().queries;
+  const { pendingHostConnect, onHostConnectRequest } = useWorkspace().events;
+  const { showCustomDialog, showConfirmDialog } = useWorkspace().dialogs;
+
+  const settingsQuery = useQuery(getComputeSettingsQuery(project?.id));
   const settings = settingsQuery.data ?? null;
-  const setSettings = (value: React.SetStateAction<ComputeSettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const loadError = settings ? null : settingsQuery.error?.message ?? null;
   const [selectedTarget, setSelectedTarget] = useState<ComputeTargetId | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const localMachineOptions = getLocalMachineQuery();
   const localMachineQuery = useQuery(localMachineOptions);
   const localMachine = localMachineQuery.data ?? null;
   const localMachineError = localMachineQuery.error?.message ?? null;
-  useEffect(() => { setSelectedTarget(null); setError(null); }, [project?.id]);
-
-  const apply = (s: ComputeSettings) => {
-    setSettings(s);
-    setError(null);
-  };
+  useEffect(() => setSelectedTarget(null), [project?.id]);
+  useEffect(() => {
+    const open = () => { if (pendingHostConnect()) setSelectedTarget("ssh"); };
+    open();
+    return onHostConnectRequest(open);
+  }, []);
+  const needsConnect = [...worstPerAlias(useEngineHosts() ?? []).values()].filter((host) => host.status === "needs_auth");
 
   // Preserve server order except for the selected default, which leads its section.
   const targets = settings ? settings.targets : null;
-  const defaultBackend = settings?.configuredDefaultBackend ?? settings?.defaultBackend;
+  const defaultBackend = settings ? (settings.projectDefault ?? machineDefault(settings)).backend : undefined;
   const orderedTargets = targets
     ? [...targets].sort(
       (a, b) => Number(b.id === defaultBackend) - Number(a.id === defaultBackend),
@@ -2387,7 +3661,39 @@ function ComputeTab({
       target={target}
       isDefault={defaultBackend === target.id}
       summary={target.id === "local" ? localMachine ? localMachineSummary(localMachine) : localMachineError ?? m.settings_page_detecting_hardware() : undefined}
-      onOpen={target.id === "local" ? undefined : () => setSelectedTarget(target.id)}
+      attention={target.id !== "ssh" || needsConnect.length === 0
+        ? undefined
+        : needsConnect.length === 1
+          ? m.settings_ssh_host_needs_connect({ host: ltr(needsConnect[0].alias) })
+          : m.settings_ssh_hosts_need_connect({ count: fmtNumber(needsConnect.length) })}
+      onOpen={target.id === "local" ? undefined : () => {
+        if (!QUICK_SETUP_TARGETS.includes(target.id)) {
+          setSelectedTarget(target.id);
+          return;
+        }
+        let editState = { dirty: false, saving: false };
+        showCustomDialog({
+          component: QuickSetupDialog,
+          props: {
+            targetId: target.id,
+            projectId: project?.id,
+            remote,
+            onEditState: (state) => { editState = state; },
+          },
+          onConfirm: () => {},
+          onCancel: () => {
+            if (editState.saving) return Promise.reject();
+            if (!editState.dirty) return;
+            return new Promise<void>((resolve, reject) => showConfirmDialog({
+              title: TARGET_LABELS[target.id](),
+              description: m.settings_k8s_discard_changes(),
+              destructive: true,
+              onConfirm: resolve,
+              onCancel: reject,
+            }));
+          },
+        });
+      }}
       onOpenEnvironment={onOpenEnvironment}
     />
   );
@@ -2408,7 +3714,6 @@ function ComputeTab({
 
   return (
     <>
-      <h1>{m.settings_page_compute()}</h1>
       <p className="settings-sub mt-0 mx-0 mb-4.5 text-base leading-relaxed text-text">
         {m.settings_page_connect_compute_backends_and_choose_where_new_runs()}
       </p>
@@ -2421,12 +3726,7 @@ function ComputeTab({
         </LoadingRow>
       ) : (
         <>
-          {error && <div className="error">{error}</div>}
-          <DefaultDestinationEditor
-            settings={settings}
-            projectId={project?.id}
-            onSaved={apply}
-          />
+          <DefaultComputeSection settings={settings} project={project} />
           <section className="mb-8">
             <h2 className="mt-0 mx-0 mb-2 text-lg">{m.settings_page_ready_to_use()}</h2>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -2441,7 +3741,6 @@ function ComputeTab({
               </div>
             </section>
           )}
-          {selected && <QuickSetupDialog target={selected} remote={remote} onClose={() => setSelectedTarget(null)} />}
         </>
       )}
     </>
@@ -2451,19 +3750,17 @@ function ComputeTab({
 // --- compute (tinker) ----------------------------------------------------------
 
 function TinkerSection({ target }: { target: ComputeTargetSummary }) {
-  const saveTinkerKeyMutation = useMutation({ mutationFn: saveTinkerKey });
+  const workspace = useWorkspace();
+  const { getTinkerSettingsQuery } = workspace.queries;
+  const { queryClient } = workspace;
 
   const [apiKey, setApiKey] = useState("");
   const [saving, setSaving] = useState(false);
   const [actionError, setError] = useState<string | null>(null);
 
-  const settingsOptions = getTinkerSettingsQuery();
-  const settingsQuery = useQuery(settingsOptions);
+  const settingsQuery = useQuery(getTinkerSettingsQuery());
   const settings = settingsQuery.data ?? null;
   const error = actionError ?? settingsQuery.error?.message ?? null;
-  const setSettings = (value: React.SetStateAction<TinkerSettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const [refreshing, setRefreshing] = useState(false);
   const checking = settingsQuery.isPending || refreshing;
 
@@ -2486,7 +3783,7 @@ function TinkerSection({ target }: { target: ComputeTargetSummary }) {
     setSaving(true);
     setError(null);
     try {
-      setSettings(await saveTinkerKeyMutation.mutateAsync(apiKey.trim()));
+      await mutSaveTinkerKey.runAsHeadlessPromise(workspace, apiKey.trim(), {});
       setApiKey("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -2528,7 +3825,7 @@ function TinkerSection({ target }: { target: ComputeTargetSummary }) {
         {error && <p className="m-0 text-sm text-accent-red">{error}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" disabled={saving || checking} onClick={() => void refresh()}>
-            <RefreshCw size={13} /> {checking ? m.common_checking() : m.settings_check_again()}
+            <RefreshCw size={14} /> {checking ? m.common_checking() : m.settings_check_again()}
           </Button>
           <Button variant="primary" type="submit" disabled={!apiKey.trim() || saving || checking}>
             {saving ? m.settings_validating() : m.common_save()}
@@ -2545,37 +3842,61 @@ function HfStatusBadge({ settings }: { settings: HfSettings }) {
   if (settings.validationStatus === "missing") return <Badge variant="warning">{m.settings_page_not_configured()}</Badge>;
   if (settings.validationStatus === "invalid") return <Badge variant="error">{m.settings_page_invalid_token()}</Badge>;
   if (settings.validationStatus !== "valid") return null;
-  if (settings.jobsWrite === true) return <Badge variant="success">{m.settings_page_ready()}</Badge>;
   if (settings.jobsWrite === false)
     return (
       <span className="inline-flex items-center gap-2">
         <Badge variant="warning">{m.settings_page_no_job_write_permission()}</Badge>
         <Tooltip content={m.settings_hf_write_permission_help()} className="text-subtext">
-          <Info size={15} />
+          <Info size={16} />
         </Tooltip>
       </span>
     );
+  if (settings.sourceStaging === false)
+    return (
+      <span className="inline-flex items-center gap-2">
+        <Badge variant="warning">{m.settings_page_no_bucket_permission()}</Badge>
+        <Tooltip content={m.settings_hf_bucket_permission_help()} className="text-subtext">
+          <Info size={16} />
+        </Tooltip>
+      </span>
+    );
+  if (settings.jobsWrite === true && settings.sourceStaging === true)
+    return <Badge variant="success">{m.settings_page_ready()}</Badge>;
   return null;
 }
 
-function HfSection({ remote }: { remote: boolean }) {
-  const saveHfTokenMutation = useMutation({ mutationFn: saveHfToken });
+export function HfSection({ remote }: { remote: boolean }) {
+  const workspace = useWorkspace();
+  const { getHfSettingsQuery } = workspace.queries;
+  const { queryClient } = workspace;
 
-  const settingsOptions = getHfSettingsQuery();
-  const settingsQuery = useQuery(settingsOptions);
+  const settingsQuery = useQuery(getHfSettingsQuery());
   const settings = settingsQuery.data ?? null;
-  const setSettings = (value: React.SetStateAction<HfSettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const loadError = settings ? null : settingsQuery.error?.message ?? null;
   const [token, setToken] = useState("");
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [namespaceSaving, setNamespaceSaving] = useState(false);
+  const namespaceLabelId = useId();
   const login = useCommandRun();
+  const busy = saving || refreshing || namespaceSaving;
+
+  async function chooseNamespace(id: string) {
+    if (!settings?.username || busy) return;
+    setNamespaceSaving(true);
+    setError(null);
+    try {
+      await mutSaveHfNamespace.runAsHeadlessPromise(workspace, id === settings.username ? null : id, {});
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNamespaceSaving(false);
+    }
+  }
 
   async function refresh() {
-    if (saving || refreshing || (!settings && !loadError)) return;
+    if (busy || (!settings && !loadError)) return;
     setRefreshing(true);
     setError(null);
     try {
@@ -2589,13 +3910,11 @@ function HfSection({ remote }: { remote: boolean }) {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!token.trim() || saving || refreshing || (!settings && !loadError)) return;
+    if (!token.trim() || busy || (!settings && !loadError)) return;
     setSaving(true);
     setError(null);
     try {
-      const next = await saveHfTokenMutation.mutateAsync(token.trim());
-      setSettings(next);
-      setError(null);
+      await mutSaveHfToken.runAsHeadlessPromise(workspace, token.trim(), {});
       setToken("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -2621,8 +3940,34 @@ function HfSection({ remote }: { remote: boolean }) {
                 {settings.username}
               </dd>
             </div>}
+            {settings.username && settings.orgs && settings.orgs.length > 0 && !(settings.namespaceError && settings.namespaceSource === "env") && (
+              <div className="flex items-center justify-between gap-4">
+                <dt id={namespaceLabelId} className="font-medium text-subtext">{m.settings_hf_namespace()}</dt>
+                <dd className="m-0 min-w-0">
+                  <OptionPicker
+                    choices={[
+                      { id: settings.username, label: m.settings_hf_namespace_personal({ name: ltr(settings.username) }) },
+                      ...settings.orgs.map((org) => ({
+                        id: org.name,
+                        label: org.plan
+                          ? m.settings_hf_namespace_org_plan({ name: ltr(org.name), plan: ltr(org.plan) })
+                          : org.name,
+                      })),
+                    ]}
+                    value={settings.namespaceError ? null : (settings.namespace ?? settings.username)}
+                    placeholder={m.settings_hf_namespace_choose()}
+                    ariaLabelledBy={namespaceLabelId}
+                    variant="field"
+                    floating
+                    dropDown
+                    disabled={settings.namespaceSource === "env" || busy}
+                    onSelect={(id) => void chooseNamespace(id)}
+                  />
+                </dd>
+              </div>
+            )}
             {(settings.validationStatus === "missing" || settings.validationStatus === "invalid" ||
-              (settings.validationStatus === "valid" && settings.jobsWrite !== null)) && (
+              (settings.validationStatus === "valid" && (settings.jobsWrite !== null || settings.sourceStaging === false))) && (
                 <div className="flex items-center justify-between gap-4">
                   <dt className="font-medium text-subtext">{m.settings_page_status()}</dt>
                   <dd className="m-0 text-text"><HfStatusBadge settings={settings} /></dd>
@@ -2632,12 +3977,29 @@ function HfSection({ remote }: { remote: boolean }) {
           {settings.validationStatus === "unreachable" && settings.validationError && (
             <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{settings.validationError}</p>
           )}
+          {settings.namespaceError && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{settings.namespaceError}</p>}
+          {settings.namespaceError && settings.namespaceSource === "syncedEnv" && settings.username && (
+            <Button
+              type="button"
+              className="mt-2 self-start"
+              disabled={busy}
+              onClick={() => void chooseNamespace(settings.username!)}
+            >
+              {m.settings_hf_namespace_use_personal({ name: ltr(settings.username) })}
+            </Button>
+          )}
+          {settings.namespaceSource === "env" && (
+            <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_hf_namespace_env_override()}</p>
+          )}
+          {settings.sourceStaging === null && settings.sourceStagingError && (
+            <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{settings.sourceStagingError}</p>
+          )}
           {settings.source === "env" && (
             <p className={SETTINGS_NOTE_CLASS_NAME}>
               {m.settings_page_hf_token_is_set_in_the_environment_and()}
             </p>
           )}
-          {settings.validationStatus === "valid" && settings.jobsWrite === null && (
+          {settings.validationStatus === "valid" && settings.jobsWrite === null && !settings.namespaceError && (
             <RunnableNote
               note={m.settings_hf_token_help({ login: "`hf auth login`", url: ltr("huggingface.co/settings/tokens") })}
               className={SETTINGS_NOTE_CLASS_NAME}
@@ -2661,10 +4023,10 @@ function HfSection({ remote }: { remote: boolean }) {
         </label>
         {error && <div className="error">{error}</div>}
         <div className="flex justify-end gap-2">
-          <Button type="button" disabled={saving || refreshing || (!settings && !loadError)} onClick={() => void refresh()}>
-            <RefreshCw size={13} /> {refreshing ? m.common_checking() : m.settings_check_again()}
+          <Button type="button" disabled={busy || (!settings && !loadError)} onClick={() => void refresh()}>
+            <RefreshCw size={14} /> {refreshing ? m.common_checking() : m.settings_check_again()}
           </Button>
-          <Button variant="primary" type="submit" disabled={!token.trim() || saving || refreshing || (!settings && !loadError)}>
+          <Button variant="primary" type="submit" disabled={!token.trim() || busy || (!settings && !loadError)}>
             {saving ? m.settings_validating() : m.common_save()}
           </Button>
         </div>
@@ -2702,28 +4064,80 @@ function showEnvError(name: string, err: unknown) {
   showAlert(message.includes(name) ? message : `${name}: ${message}`, "error");
 }
 
+/** A saved variable's description, edited in place. */
+function EnvDescription({ name, description, projectId }: { name: string; description: string; projectId?: string }) {
+  const workspace = useWorkspace();
+
+  const [value, setValue] = useState(description);
+  // Reset during render: an effect would also rerun when a hidden machine is shown and erase the edit.
+  const [shown, setShown] = useState(description);
+  if (shown !== description) {
+    setShown(description);
+    setValue(description);
+  }
+
+  function save() {
+    if (value.trim() === description) return;
+    mutSetEnvVar.runWithOptions(workspace, { key: name, description: value.trim(), projectId }, {
+      onError: (err) => { setValue(description); showEnvError(name, err); },
+    });
+  }
+
+  return (
+    <Input
+      variant="inline"
+      className="h-6 text-sm text-subtext"
+      value={value}
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={save}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+        if (e.key === "Escape") setValue(description);
+      }}
+      placeholder={m.settings_env_add_description()}
+      aria-label={m.settings_env_description_of({ name: ltr(name) })}
+    />
+  );
+}
+
 /** One variable row. Set: masked value + delete. Unset: inline value input. */
 function EnvRow({
   name,
   entry,
-  onVars,
+  projectId,
+  setInProject = false,
 }: {
   name: string;
   entry: EnvVar | undefined;
-  onVars: (vars: EnvVar[]) => void;
+  /** The project this row's variable belongs to; none for every project's. */
+  projectId?: string;
+  /** The open project saves its own value under this name. */
+  setInProject?: boolean;
 }) {
-  const setEnvVarMutation = useMutation({ mutationFn: (args: Parameters<typeof setEnvVar>) => setEnvVar(...args) });
-  const deleteEnvVarMutation = useMutation({ mutationFn: deleteEnvVar });
+  const workspace = useWorkspace();
+  const { id: elementId } = useContext(WorkspaceDomContext);
 
-  const [value, setValue] = useState("");
+  const plain = entry?.value != null;
+  const stored = entry?.value ?? "";
+  const [value, setValue] = useState(stored);
   const [saving, setSaving] = useState(false);
+  // Reset during render: an effect would also rerun when a hidden machine is shown and erase the edit.
+  const [shownStored, setShownStored] = useState(stored);
+  if (shownStored !== stored) {
+    setShownStored(stored);
+    setValue(stored);
+  }
+  const dirty = value.trim() !== stored;
 
   async function save() {
-    if (!value.trim() || saving) return;
+    // An unchanged plain row shows a cleaned value; resaving it would drop a token in the stored URL.
+    if (!value.trim() || saving || (plain && !dirty)) return;
     setSaving(true);
     try {
-      onVars(await setEnvVarMutation.mutateAsync([name, value.trim()]));
-      setValue("");
+      const saved = await mutSetEnvVar.runAsHeadlessPromise(workspace, { key: name, value: value.trim(), projectId }, {});
+      // The server may normalize a plain value back to what was already stored.
+      const vars = projectId ? saved.projectVars : saved.vars;
+      setValue(plain ? vars?.find((v) => v.key === name)?.value ?? "" : "");
     } catch (err) {
       showEnvError(name, err);
     } finally {
@@ -2731,33 +4145,30 @@ function EnvRow({
     }
   }
 
-  async function remove() {
+  function remove() {
     if (saving) return;
-    setSaving(true);
-    try {
-      onVars(await deleteEnvVarMutation.mutateAsync(name));
-    } catch (err) {
-      showEnvError(name, err);
-    } finally {
-      setSaving(false);
-    }
+    mutDeleteEnvVar.runWithOptions(workspace, name, projectId, { onError: (err) => showEnvError(name, err) });
   }
 
   return (
     <>
-      <tr>
-        <td className="font-mono text-sm">{name}</td>
+      <tr id={projectId ? undefined : elementId(`env-${name}`)} tabIndex={-1} className="outline-none focus:bg-highlight">
+        <td>
+          <div className="font-mono text-sm">{name}</div>
+          {entry && <EnvDescription name={name} description={entry.description ?? ""} projectId={projectId} />}
+        </td>
         <td className="text-base text-subtext">
-          {entry ? (
+          {entry && !plain ? (
             <>
               {entry.maskedValue}
               {entry.inProcessEnv && <Badge>{m.settings_page_overridden_by_env()}</Badge>}
+              {!entry.inProcessEnv && setInProject && <Badge>{m.settings_env_set_in_project()}</Badge>}
             </>
           ) : (
             <Input
               variant="inline"
               className="text-base"
-              type="password"
+              type={plain ? "text" : "password"}
               value={value}
               onChange={(e) => setValue(e.target.value)}
               onKeyDown={(e) => {
@@ -2765,26 +4176,29 @@ function EnvRow({
                   e.preventDefault();
                   void save();
                 }
-                if (e.key === "Escape" && !saving) setValue("");
+                if (e.key === "Escape" && !saving) setValue(stored);
               }}
               placeholder={m.settings_page_value()}
               aria-label={m.a11y_value_for({ name: ltr(name) })}
-              autoComplete="new-password"
+              autoComplete={plain ? "off" : "new-password"}
               disabled={saving}
             />
           )}
+          {plain && entry?.inProcessEnv && <Badge>{m.settings_page_overridden_by_env()}</Badge>}
+          {plain && !entry?.inProcessEnv && setInProject && <Badge>{m.settings_env_set_in_project()}</Badge>}
         </td>
         <td>
-          {entry ? (
-            <IconButton
-              className="[&:hover:not(:disabled)]:text-accent-red"
-              title={m.a11y_delete_item({ name: ltr(name) })}
-              aria-label={m.a11y_delete_item({ name: ltr(name) })}
-              onClick={() => void remove()}
-              disabled={saving}
-            >
-              <Trash2 size={13} />
-            </IconButton>
+          {entry && !(plain && dirty && value.trim()) ? (
+            <Tooltip interactive content={m.a11y_delete_item({ name: ltr(name) })}>
+              <IconButton
+                className="[&:hover:not(:disabled)]:text-accent-red"
+                aria-label={m.a11y_delete_item({ name: ltr(name) })}
+                onClick={remove}
+                disabled={saving}
+              >
+                <Trash2 size={14} />
+              </IconButton>
+            </Tooltip>
           ) : (
             value.trim() && (
               <Button size="small" onClick={() => void save()} disabled={saving}>
@@ -2799,15 +4213,9 @@ function EnvRow({
   );
 }
 
-/** The in-table row for a new custom variable (opened by “Add variable”). */
-function AddVarRow({
-  onVars,
-  onDone,
-}: {
-  onVars: (vars: EnvVar[]) => void;
-  onDone: () => void;
-}) {
-  const setEnvVarMutation = useMutation({ mutationFn: (args: Parameters<typeof setEnvVar>) => setEnvVar(...args) });
+/** The in-table row for a new custom variable (opened by "Add variable"). */
+function AddVarRow({ projectId, onDone }: { projectId?: string; onDone: () => void }) {
+  const workspace = useWorkspace();
 
   const [key, setKey] = useState("");
   const [value, setValue] = useState("");
@@ -2817,7 +4225,7 @@ function AddVarRow({
     if (!key.trim() || !value.trim() || saving) return;
     setSaving(true);
     try {
-      onVars(await setEnvVarMutation.mutateAsync([key.trim(), value.trim()]));
+      await mutSetEnvVar.runAsHeadlessPromise(workspace, { key: key.trim(), value: value.trim(), projectId }, {});
       onDone();
     } catch (err) {
       showEnvError(key.trim(), err);
@@ -2874,14 +4282,16 @@ function AddVarRow({
           >
             {saving ? m.common_saving() : m.common_save()}
           </Button>
-          <IconButton
-            title={m.settings_page_cancel()}
-            aria-label={m.settings_page_cancel_new_variable()}
-            onClick={onDone}
-            disabled={saving}
-          >
-            <X size={13} />
-          </IconButton>
+          <Tooltip interactive content={m.settings_page_cancel()}>
+            <IconButton
+              aria-description={m.settings_page_cancel()}
+              aria-label={m.settings_page_cancel_new_variable()}
+              onClick={onDone}
+              disabled={saving}
+            >
+              <X size={14} />
+            </IconButton>
+          </Tooltip>
         </td>
       </tr>
       {key.trim() !== "HF_TOKEN" && HF_TOKEN_RE.test(value.trim()) && <HfHintRow />}
@@ -2889,15 +4299,29 @@ function AddVarRow({
   );
 }
 
-function EnvVarsSection() {
-  const varsOptions = getEnvVarsQuery();
-  const varsQuery = useQuery(varsOptions);
-  const vars = varsQuery.data ?? null;
-  const setVars = (value: React.SetStateAction<EnvVar[] | null>) => {
-    setScopedQueryData(varsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
-  const loadError = vars ? null : varsQuery.error?.message ?? null;
+const ENV_TABLE_CLASS_NAME = "env-table w-full table-fixed border-collapse text-base [&_td:first-child]:w-[32%] [&_td:first-child]:wrap-anywhere [&_.badge]:ms-2 [&_td]:h-12 [&_td]:pt-0 [&_td]:pe-2.5 [&_td]:pb-0 [&_td]:ps-0 [&_td]:align-middle [&_td]:border-b [&_td]:border-b-border-variant [&_tr:last-child_td]:border-b-0 [&_td:last-child]:w-29 [&_td:last-child]:whitespace-nowrap [&_td:last-child]:text-end [&_td[colspan]]:whitespace-normal [&_td[colspan]]:text-start [&_.icon-btn]:ms-2 [&_.icon-btn]:align-middle";
+
+/** The variable an agent row opened Environment for, until its row takes focus. Each tab mounts its own view. */
+let pendingEnvFocus: string | null = null;
+
+function EnvVarsSection({ project }: { project: Project | null }) {
+  const { id: elementId } = useContext(WorkspaceDomContext);
+  const varsQuery = useQuery(useWorkspace().queries.getEnvVarsQuery(project?.id));
+  const settings = varsQuery.data ?? null;
+  const vars = settings?.vars ?? null;
+  const loaded = vars !== null;
+
+  useEffect(() => {
+    if (!pendingEnvFocus || !loaded) return;
+    const row = document.getElementById(elementId(`env-${pendingEnvFocus}`));
+    pendingEnvFocus = null;
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: "center" });
+  }, [loaded]);
+  const projectVars = settings?.projectVars ?? [];
+  const loadError = settings ? null : varsQuery.error?.message ?? null;
   const [adding, setAdding] = useState(false);
+  const [addingToProject, setAddingToProject] = useState(false);
 
   // Recommended keys first (fixed order), then custom variables in file order.
   const customKeys =
@@ -2925,24 +4349,95 @@ function EnvVarsSection() {
             <Spinner /> {m.settings_page_loading()}
           </LoadingRow>
         ) : (
-          <table className="env-table w-full table-fixed border-collapse text-base [&_td:first-child]:w-[32%] [&_td:first-child]:wrap-anywhere [&_.badge]:ms-2 [&_td]:h-12 [&_td]:pt-0 [&_td]:pe-2.5 [&_td]:pb-0 [&_td]:ps-0 [&_td]:align-middle [&_td]:border-b [&_td]:border-b-border-variant [&_td:last-child]:w-29 [&_td:last-child]:whitespace-nowrap [&_td:last-child]:text-end [&_td[colspan]]:whitespace-normal [&_td[colspan]]:text-start [&_.icon-btn]:ms-2 [&_.icon-btn]:align-middle">
+          <table className={ENV_TABLE_CLASS_NAME}>
             <tbody>
               {names.map((name) => (
                 <EnvRow
                   key={name}
                   name={name}
                   entry={vars.find((v) => v.key === name)}
-                  onVars={setVars}
+                  setInProject={projectVars.some((v) => v.key === name)}
                 />
               ))}
               {adding && (
-                <AddVarRow onVars={setVars} onDone={() => setAdding(false)} />
+                <AddVarRow onDone={() => setAdding(false)} />
               )}
             </tbody>
           </table>
         )}
+        {vars?.some((v) => v.key === "TRACKIO_SERVER_URL" || v.key === "TRACKIO_SPACE_ID") && (
+          // Any change to the saved Trackio values, from here or elsewhere, resets an old result.
+          <TrackioCheck
+            key={vars.filter((v) => v.key.startsWith("TRACKIO_")).map((v) => `${v.key}=${v.value ?? v.maskedValue}`).join()}
+            space={vars.some((v) => v.key === "TRACKIO_SPACE_ID")}
+          />
+        )}
       </div>
+      {project && settings && (
+        <>
+          <h2 dir="auto" className="mt-8">{m.settings_env_project_heading({ project: autoDir(project.name) })}</h2>
+          <div className="mb-4.5 flex items-center justify-between gap-4">
+            <p className="m-0 text-base leading-relaxed text-text">{m.settings_env_project_note()}</p>
+            <Button size="small" className="shrink-0" onClick={() => setAddingToProject(true)} disabled={addingToProject}>
+              <Plus size={12} /> {m.settings_page_add_variable()}
+            </Button>
+          </div>
+          <div className={SETTINGS_CARD_CLASS_NAME}>
+            {projectVars.length === 0 && !addingToProject ? (
+              <p className="m-0 text-base text-subtext">{m.settings_env_project_empty()}</p>
+            ) : (
+              <table className={ENV_TABLE_CLASS_NAME}>
+                <tbody>
+                  {projectVars.map((entry) => (
+                    <EnvRow key={entry.key} name={entry.key} entry={entry} projectId={project.id} />
+                  ))}
+                  {addingToProject && (
+                    <AddVarRow projectId={project.id} onDone={() => setAddingToProject(false)} />
+                  )}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </>
+      )}
     </>
+  );
+}
+
+function TrackioCheck({ space }: { space: boolean }) {
+  const { trackioPreflight } = useWorkspace().api;
+
+  const [test, setTest] = useState<"testing" | TrackioPreflight | null>(null);
+
+  async function runPreflight() {
+    setTest("testing");
+    try {
+      setTest(await trackioPreflight());
+    } catch (err) {
+      setTest({ reachable: false, version: null, writeAccess: null, spaceStage: null, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  const result = test === null || test === "testing" ? null : test;
+  const details = result
+    ? [
+        result.version && m.settings_trackio_version({ version: ltr(result.version) }),
+        result.spaceStage && result.spaceStage !== "RUNNING" && m.settings_trackio_space_stage({ stage: ltr(result.spaceStage) }),
+        result.writeAccess === true && (space ? m.settings_trackio_hf_write_ok() : m.settings_trackio_write_ok()),
+        result.writeAccess === false && (space ? m.settings_trackio_hf_write_rejected() : m.settings_trackio_write_rejected()),
+      ].filter(Boolean)
+    : [];
+  return (
+    <div className="mt-3">
+      <div className="flex items-center gap-2.5">
+        <Button type="button" size="small" onClick={() => void runPreflight()} disabled={test === "testing"}>
+          {m.settings_trackio_test()}
+        </Button>
+        <PreflightBadge test={test} />
+      </div>
+      {details.length > 0 && <p className="m-0 mt-2 text-sm text-subtext">{details.join(" · ")}</p>}
+      {result?.error && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{result.error}</p>}
+    </div>
   );
 }
 
@@ -2958,6 +4453,12 @@ const THEME_OPTIONS: {
     { value: "dark", label: m.settings_theme_dark, icon: Moon },
   ];
 
+const CHAT_WIDTH_OPTIONS: { value: ChatWidth; label: () => string }[] = [
+  { value: "balanced", label: m.settings_chat_width_balanced },
+  { value: "wide", label: m.settings_chat_width_wide },
+  { value: "full", label: m.settings_chat_width_full },
+];
+
 const LOCALE_CHOICES: { id: Locale; label: string }[] = [
   { id: "en", label: "English" },
   { id: "zh-CN", label: "简体中文" },
@@ -2965,11 +4466,20 @@ const LOCALE_CHOICES: { id: Locale; label: string }[] = [
   { id: "ar", label: "العربية" },
   { id: "es", label: "Español" },
   { id: "hi", label: "हिन्दी" },
+  { id: "ko", label: "한국어" },
+  { id: "ja", label: "日本語" },
+  { id: "pl", label: "Polski" },
+  { id: "ru", label: "Русский" },
+  { id: "tr", label: "Türkçe" },
+  { id: "vi", label: "Tiếng Việt" },
+  { id: "te", label: "తెలుగు" },
 ];
 
 function AppearanceTab() {
   const locale = useLocale();
   const [preference, setPreference] = useThemePreference();
+  const [coloredMarkdown, setColoredMarkdown] = useColoredMarkdown();
+  const [chatWidth, setChatWidth] = useChatWidth();
 
   // Arrow keys move selection relative to the focused radio, with focus
   // following the new choice (WAI-ARIA radio pattern).
@@ -2997,10 +4507,10 @@ function AppearanceTab() {
     <>
       <h2>{m.settings_appearance_heading()}</h2>
       <div className={`${SETTINGS_CARD_CLASS_NAME} mt-3`}>
-        <div className={`${PROJECT_DEFAULT_ROW_CLASS_NAME} pb-3.5`}>
+        <div className={`${PROJECT_DEFAULT_ROW_CLASS_NAME} flex-wrap gap-y-2`}>
           <div className="project-default-title text-base font-medium">{m.settings_theme_heading()}</div>
           <div
-            className="theme-segmented inline-flex flex-none gap-0.5 p-0.5 border border-border rounded-md bg-surface"
+            className={`${SEGMENTED_CLASS_NAME} theme-segmented flex-none`}
             role="radiogroup"
             aria-label={m.settings_theme_heading()}
             onKeyDown={onKeyDown}
@@ -3012,7 +4522,7 @@ function AppearanceTab() {
                 role="radio"
                 aria-checked={preference === value}
                 tabIndex={preference === value ? 0 : -1}
-                className={`theme-segment inline-flex items-center gap-1.5 py-[5px] px-2.5 rounded-sm text-subtext text-sm cursor-pointer transition-[background,color] duration-120 ease-standard [&:hover:not(.on)]:text-text [&:hover:not(.on)]:bg-highlight [&.on]:text-background [&.on]:bg-primary [&:focus-visible]:outline-2 [&:focus-visible]:outline-solid [&:focus-visible]:outline-text [&:focus-visible]:outline-offset-2 ${preference === value ? "on" : ""}`}
+                className={`theme-segment ${preference === value ? "active" : ""}`}
                 onClick={() => setPreference(value)}
               >
                 <Icon size={14} />
@@ -3020,6 +4530,41 @@ function AppearanceTab() {
               </button>
             ))}
           </div>
+        </div>
+        <div className={`${PROJECT_DEFAULT_ROW_CLASS_NAME} flex-wrap gap-y-2`}>
+          <div>
+            <div className="project-default-title text-base font-medium">{m.settings_chat_width_heading()}</div>
+            <p>{m.settings_chat_width_description()}</p>
+          </div>
+          <div
+            className={`${SEGMENTED_CLASS_NAME} flex-none`}
+            role="group"
+            aria-label={m.settings_chat_width_heading()}
+          >
+            {CHAT_WIDTH_OPTIONS.map(({ value, label }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={chatWidth === value}
+                className={chatWidth === value ? "active" : ""}
+                onClick={() => setChatWidth(value)}
+              >
+                {label()}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
+          <div>
+            <div className="project-default-title text-base font-medium">{m.settings_colored_markdown_heading()}</div>
+            <p>{m.settings_colored_markdown_description()}</p>
+          </div>
+          <Switch
+            type="button"
+            checked={coloredMarkdown}
+            aria-label={m.settings_colored_markdown_heading()}
+            onClick={() => setColoredMarkdown(!coloredMarkdown)}
+          />
         </div>
         <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
           <div className="project-default-title text-base font-medium">{m.settings_language_heading()}</div>
@@ -3045,6 +4590,7 @@ function AppearanceTab() {
 const CHANNEL_LABELS: Record<InstallChannel, () => string> = {
   installer: m.updates_channel_installer,
   "app-bundle": m.updates_channel_app,
+  appimage: m.updates_channel_appimage,
   portable: m.updates_channel_portable,
   cargo: m.updates_channel_cargo,
   homebrew: m.updates_channel_homebrew,
@@ -3060,13 +4606,16 @@ const MANUAL_UPDATE_HINT: Partial<Record<InstallChannel, () => string>> = {
 };
 
 function UpdatesTab() {
-  const setAutoUpdateApiMutation = useMutation({ mutationFn: (args: Parameters<typeof setAutoUpdateApi>) => setAutoUpdateApi(...args) });
+  const workspace = useWorkspace();
+  const { showConfirmDialog } = workspace.dialogs;
 
-  const { status, error: loadError, apply } = useUpdateStatus();
-  // Per-action only so the right button reads "Working…"; any write disables
-  // all of them, since they mutate overlapping state.
-  const [busy, setBusy] = useState<"auto" | "apply" | "cli" | null>(null);
+  const { status, error: loadError } = useUpdateStatus();
+  const runtime = useRuntime();
+  // Per-action only so the right button reads "Working…"; installing locks the
+  // switches too, since its answer replaces the whole status.
+  const [busy, setBusy] = useState<"apply" | "cli" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const channelGroupRef = useRef<HTMLDivElement>(null);
   const restart = useRestartApp(status);
   const locked = busy !== null || restart.restarting;
 
@@ -3087,9 +4636,7 @@ function UpdatesTab() {
     );
   }
 
-  // Every mutating call returns the authoritative status; adopting it is what
-  // keeps the switch honest when a write fails or another client changes it.
-  const run = async (which: "auto" | "apply" | "cli", action: () => Promise<unknown>) => {
+  const run = async (which: "apply" | "cli", action: () => Promise<unknown>) => {
     setBusy(which);
     setError(null);
     try {
@@ -3101,7 +4648,33 @@ function UpdatesTab() {
     }
   };
 
-  return (
+  const showError = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+
+  const applyChannel = (channel: "stable" | "canary") => {
+    setError(null);
+    mutSetReleaseChannel.runWithOptions(workspace, channel, { onError: showError });
+    requestAnimationFrame(() => {
+      const group = channelGroupRef.current;
+      if (group?.contains(document.activeElement)) group.querySelector<HTMLButtonElement>(`[data-channel="${channel}"]`)?.focus();
+    });
+  };
+
+  const changeChannel = (channel: "stable" | "canary") => {
+    if (locked || status.releaseChannel === channel) return;
+    if (channel === "canary") showConfirmDialog({
+      title: m.settings_canary_confirm_title(),
+      description: m.settings_canary_confirm_description(),
+      confirmLabel: m.settings_canary_confirm_action(),
+      onCancel: "close",
+      onConfirm: async () => {
+        setError(null);
+        await mutSetReleaseChannel.runAsHeadlessPromise(workspace, "canary", {});
+      },
+    });
+    else applyChannel(channel);
+  };
+
+  return <>{(
     <>
       <h2>{m.settings_page_updates()}</h2>
       <div className={`${SETTINGS_CARD_CLASS_NAME} mt-3`}>
@@ -3147,6 +4720,31 @@ function UpdatesTab() {
 
         {status.selfUpdates ? (
           <>
+            {status.releaseChannelsAvailable && (
+              <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
+                <div>
+                  <div className="project-default-title text-base font-medium">{m.settings_update_channel()}</div>
+                  <p>{status.releaseChannel === "stable" ? m.settings_update_stable_description() : m.settings_update_canary_description()}</p>
+                </div>
+                <div ref={channelGroupRef} className={SEGMENTED_CLASS_NAME} role="radiogroup" aria-label={m.settings_update_channel()}
+                  aria-disabled={locked}
+                  onKeyDown={(event) => {
+                    if (locked || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+                    event.preventDefault();
+                    const next = status.releaseChannel === "stable" ? "canary" : "stable";
+                    changeChannel(next);
+                  }}>
+                  {(["stable", "canary"] as const).map((channel) => (
+                    <button key={channel} type="button" role="radio" data-channel={channel}
+                      aria-checked={status.releaseChannel === channel} tabIndex={status.releaseChannel === channel ? 0 : -1}
+                      className={status.releaseChannel === channel ? "active" : ""}
+                      onClick={() => changeChannel(channel)}>
+                      {channel === "stable" ? m.settings_update_channel_stable() : m.settings_update_channel_canary()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
               <div>
                 <div className="project-default-title text-base font-medium">
@@ -3163,27 +4761,35 @@ function UpdatesTab() {
                 checked={status.autoUpdate}
                 aria-label={m.settings_page_install_updates_automatically()}
                 disabled={locked}
-                onClick={() =>
-                  void run("auto", () => setAutoUpdateApiMutation.mutateAsync([!status.autoUpdate]).then(apply))
-                }
+                onClick={() => {
+                  setError(null);
+                  mutSetAutoUpdate.runWithOptions(workspace, !status.autoUpdate, { onError: showError });
+                }}
               />
             </div>
             <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
               <div>
                 <div className="project-default-title text-base font-medium">
-                  {status.updateAvailable ? m.settings_update_to_version({ version: ltr(status.latest ?? "—") }) : m.settings_check_for_updates()}
+                  {status.waitingForStable ? m.settings_waiting_for_stable() : status.waitingForCanary ? m.settings_waiting_for_canary() : status.updateAvailable ? m.settings_update_to_version({ version: ltr(status.latest ?? "—") }) : m.settings_check_for_updates()}
                 </div>
                 <p>
-                  {status.updateAvailable
+                  {status.waitingForStable
+                    ? m.settings_stable_catches_up()
+                    : status.waitingForCanary
+                    ? m.settings_canary_catches_up()
+                    : status.updateAvailable
                     ? m.settings_install_release_now()
                     : m.settings_checks_automatically()}
+                  {status.updateAvailable && status.latestTag && (
+                    <> <a href={releaseNotesUrl(status.latestTag)} target="_blank" rel="noreferrer" className="underline">{m.settings_release_notes()}</a></>
+                  )}
                 </p>
               </div>
               <Button size="small"
                 type="button"
 
                 disabled={locked}
-                onClick={() => void run("apply", () => applyUpdate().then(apply))}
+                onClick={() => void run("apply", () => mutApplyUpdate.runAsHeadlessPromise(workspace, {}))}
               >
                 {busy === "apply"
                   ? m.chat_working()
@@ -3210,34 +4816,46 @@ function UpdatesTab() {
         {status.channel === "app-bundle" && (
           <InstallCliRow busy={busy} disabled={locked} run={run} />
         )}
+        {bugReportsOffered(runtime, status) && <BugReportsRow />}
         {error && <div className="error">{error}</div>}
       </div>
     </>
+  )}</>;
+}
+
+function BugReportsRow() {
+  const workspace = useWorkspace();
+  const settings = useQuery(workspace.queries.getBugReportsQuery());
+  const save = useMutate(mutSetBugReports);
+  const failure = save.error ?? settings.error;
+  const label = m.settings_bug_reports_linear();
+
+  return (
+    <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
+      <div>
+        <div className="project-default-title text-base font-medium">{label}</div>
+        <p>{m.settings_bug_reports_linear_description()}</p>
+        {failure && <div className="error">{failure instanceof Error ? failure.message : String(failure)}</div>}
+      </div>
+      <Switch
+        type="button"
+        checked={settings.data?.linear ?? false}
+        aria-label={label}
+        disabled={!settings.data}
+        onClick={() => settings.data && save.run(workspace, !settings.data.linear)}
+      />
+    </div>
   );
 }
 
 function TelemetryTab() {
-  const setTelemetryMutation = useMutation({ mutationFn: setTelemetry });
+  const workspace = useWorkspace();
 
-  const settingsOptions = getTelemetryQuery();
-  const settingsQuery = useQuery(settingsOptions);
+  const settingsQuery = useQuery(workspace.queries.getTelemetryQuery());
   const settings = settingsQuery.data ?? null;
-  const setSettings = (value: React.SetStateAction<TelemetrySettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
-  const [saving, setSaving] = useState(false);
-  const [actionError, setError] = useState<string | null>(null);
-  const error = actionError ?? settingsQuery.error?.message ?? null;
-
-  const toggle = () => {
-    if (!settings || saving) return;
-    setSaving(true);
-    setError(null);
-    void setTelemetryMutation.mutateAsync(!settings.preferenceEnabled)
-      .then(setSettings)
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setSaving(false));
-  };
+  const save = useMutate(mutSetTelemetry);
+  const failure = save.error ?? settingsQuery.error;
+  const error = failure ? (failure instanceof Error ? failure.message : String(failure)) : null;
 
   return (
     <>
@@ -3255,7 +4873,7 @@ function TelemetryTab() {
                     content={`${m.settings_page_currently_off()} ${settings.reason}.`}
                     className="text-subtext"
                   >
-                    <Info size={15} />
+                    <Info size={16} />
                   </Tooltip>
                 )}
               </div>
@@ -3265,8 +4883,8 @@ function TelemetryTab() {
               type="button"
               checked={settings.enabled}
               aria-label={m.settings_page_anonymous_usage_analytics()}
-              disabled={saving || settings.locked}
-              onClick={toggle}
+              disabled={settings.locked}
+              onClick={() => save.run(workspace, !settings.preferenceEnabled)}
             />
           </div>
           {error && <div className="error">{error}</div>}
@@ -3287,6 +4905,7 @@ const SLACK_SOCKET_BADGES: Record<SlackSettings["socket"]["state"], BadgeVariant
 
 /** The Slack app half of Settings → Slack: tokens, channel, who may reply, and the Socket Mode connection. */
 function SlackAppSettings({ settings, onSaved }: { settings: SlackSettings; onSaved: (next: SlackSettings) => void }) {
+  const api = useWorkspace().api;
   const app = settings.app;
   const [channelId, setChannelId] = useState(app.channelId);
   const [allowed, setAllowed] = useState(app.allowedUserIds.join(", "));
@@ -3298,7 +4917,7 @@ function SlackAppSettings({ settings, onSaved }: { settings: SlackSettings; onSa
     allowedUserIds: app.allowedUserIds,
     holdSocket: app.holdSocket,
   });
-  const save = (update: SlackAppUpdate) => setSlackApp(update);
+  const save = (update: SlackAppUpdate) => api.setSlackApp(update);
   const apply = (update: SlackAppUpdate) => {
     if (saving) return;
     setSaving(true);
@@ -3426,6 +5045,9 @@ function SlackProjectEditor({
   initial: ProjectSlack;
   global: SlackSettings;
 }) {
+  const { getProjectSlackQuery } = useWorkspace().queries;
+  const api = useWorkspace().api;
+  const workspace = useWorkspace();
   const [channelId, setChannelId] = useState(initial.channelId ?? "");
   const [useGlobalRepliers, setUseGlobalRepliers] = useState(initial.allowedUserIds === null);
   const [repliers, setRepliers] = useState((initial.allowedUserIds ?? []).join(", "));
@@ -3444,8 +5066,8 @@ function SlackProjectEditor({
     if (saving || !dirty) return;
     setSaving(true);
     setError(null);
-    void setProjectSlack(projectId, draft)
-      .then((saved) => setScopedQueryData(getProjectSlackQuery(projectId).queryKey, saved))
+    void api.setProjectSlack(projectId, draft)
+      .then((saved) => workspace.setScopedQueryData(getProjectSlackQuery(projectId).queryKey, saved))
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
       .finally(() => setSaving(false));
   };
@@ -3507,6 +5129,7 @@ function SlackProjectEditor({
 
 /** Settings → Slack: the open project's channel, reply list, and event toggles, overriding the global Slack settings on the Projects page. */
 function ProjectSlackSection({ project }: { project: Project }) {
+  const { getSlackSettingsQuery, getProjectSlackQuery } = useWorkspace().queries;
   const global = useQuery(getSlackSettingsQuery());
   const current = useQuery(getProjectSlackQuery(project.id));
   const error = global.error?.message ?? current.error?.message ?? null;
@@ -3530,8 +5153,11 @@ function ProjectSlackSection({ project }: { project: Project }) {
 
 /** The Slack settings shared by every project: the Slack tab on the Projects page. */
 export function SlackGlobalSettings({ heading = true }: { heading?: boolean }) {
-  const deleteWebhookMutation = useMutation({ mutationFn: deleteSlackWebhook });
-  const setEventsMutation = useMutation({ mutationFn: setSlackEvents });
+  const api = useWorkspace().api;
+  const workspace = useWorkspace();
+  const { getSlackSettingsQuery } = useWorkspace().queries;
+  const deleteWebhookMutation = useMutation({ mutationFn: api.deleteSlackWebhook });
+  const setEventsMutation = useMutation({ mutationFn: api.setSlackEvents });
 
   const settingsOptions = getSlackSettingsQuery();
   // Poll while this machine holds the Socket Mode connection, so its status stays current.
@@ -3541,7 +5167,7 @@ export function SlackGlobalSettings({ heading = true }: { heading?: boolean }) {
   });
   const settings = settingsQuery.data ?? null;
   const patch = (next: Partial<SlackSettings>) =>
-    setScopedQueryData(settingsOptions.queryKey, {
+    workspace.setScopedQueryData(settingsOptions.queryKey, {
       hasWebhook: settings?.hasWebhook ?? false,
       app: settings?.app ?? EMPTY_SLACK_APP,
       socket: settings?.socket ?? { state: "off", since: 0, error: null },
@@ -3579,7 +5205,7 @@ export function SlackGlobalSettings({ heading = true }: { heading?: boolean }) {
     // No persisted state to render for a one-off probe; report through a toast instead.
     if (!canPost || testing) return;
     setTesting(true);
-    void slackPreflight()
+    void api.slackPreflight()
       .then((result: SlackPreflightResult) => {
         showAlert(result.ok ? m.settings_page_slack_test_success() : (result.error ?? m.settings_page_slack_test_failed()), result.ok ? "success" : "error");
       })
@@ -3590,7 +5216,7 @@ export function SlackGlobalSettings({ heading = true }: { heading?: boolean }) {
   const sendDigest = (kind: "daily" | "weekly") => {
     if (!canPost || sendingDigest) return;
     setSendingDigest(kind);
-    void sendSlackDigest(kind)
+    void api.sendSlackDigest(kind)
       .then((report: SlackDigestReport) => {
         if (report.failed > 0) {
           showAlert(m.settings_page_slack_digest_failed({ count: report.failed }), "error");
@@ -3634,7 +5260,7 @@ export function SlackGlobalSettings({ heading = true }: { heading?: boolean }) {
             </div>
           ) : (
             <TokenForm
-              save={saveSlackWebhook}
+              save={api.saveSlackWebhook}
               onSaved={(result) => patch({ hasWebhook: result.hasWebhook })}
               placeholder={m.settings_page_slack_webhook_url_placeholder()}
               createHref="https://api.slack.com/messaging/webhooks"
@@ -3731,11 +5357,11 @@ function InstallCliRow({
   disabled,
   run,
 }: {
-  busy: "auto" | "apply" | "cli" | null;
+  busy: "apply" | "cli" | null;
   disabled: boolean;
   run: (which: "cli", action: () => Promise<unknown>) => Promise<void>;
 }) {
-  const installCliMutation = useMutation({ mutationFn: installCli });
+  const workspace = useWorkspace();
 
   const [result, setResult] = useState<InstalledCli | null>(null);
   // Set once a plain install was refused for an existing orx on PATH; the retry
@@ -3744,7 +5370,7 @@ function InstallCliRow({
 
   const install = (force: boolean) =>
     void run("cli", () =>
-      installCliMutation.mutateAsync(force)
+      mutInstallCli.runAsHeadlessPromise(workspace, force, {})
         .then((r) => {
           setResult(r);
           setNeedsForce(false);
@@ -3790,41 +5416,56 @@ function InstallCliRow({
 
 // --- project defaults ----------------------------------------------------------
 
-function ProjectDefaultsTab({ remote }: { remote: boolean }) {
-  const setProjectDefaultsMutation = useMutation({ mutationFn: (args: Parameters<typeof setProjectDefaults>) => setProjectDefaults(...args) });
+function GithubSettings({ remote }: { remote: boolean }) {
+  const workspace = useWorkspace();
+  const {
+    getProjectDefaultsQuery,
+    githubAccountQuery,
+    githubOrganizationsQuery,
+  } = workspace.queries;
+  const { queryClient } = workspace;
 
-  const settingsOptions = getProjectDefaultsQuery();
-  const settingsQuery = useQuery(settingsOptions);
+  const settingsQuery = useQuery(getProjectDefaultsQuery());
   const settings = settingsQuery.data ?? null;
-  const setSettings = (value: React.SetStateAction<ProjectDefaultsSettings | null>) => {
-    setScopedQueryData(settingsOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
-  const [saving, setSaving] = useState(false);
-  const [actionError, setError] = useState<string | null>(null);
-  const error = actionError ?? settingsQuery.error?.message ?? null;
+  useQuery({ ...githubAccountQuery(), enabled: Boolean(settings?.githubAuthenticated) });
+  useQuery({ ...githubOrganizationsQuery(), enabled: Boolean(settings?.githubAuthenticated) });
+  const save = useMutate(mutSetGithubForNewProjects);
+  const failure = save.error ?? settingsQuery.error;
+  const error = failure ? (failure instanceof Error ? failure.message : String(failure)) : null;
 
-  const load = async () => { await settingsQuery.refetch({ cancelRefetch: false }); };
+  const load = async () => {
+    await settingsQuery.refetch({ cancelRefetch: false });
+    await Promise.all([
+      queryClient.invalidateQueries(githubAccountQuery()),
+      queryClient.invalidateQueries(githubOrganizationsQuery()),
+    ]);
+  };
   const gh = useCommandRun();
-
-  const toggle = () => {
-    if (!settings || saving) return;
-    const enabled = !settings.githubForNewProjects;
-    setSaving(true);
-    setError(null);
-    void setProjectDefaultsMutation.mutateAsync([enabled, true])
-      .then(setSettings)
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setSaving(false));
-  };
 
   return (
     <>
-      <h2>{m.settings_page_general()}</h2>
+      <h2>{m.settings_page_git_hub_publishing()}</h2>
       {!settings ? (
-        error ? <div className="error">{error}</div> : <LoadingRow><Spinner /> {m.settings_page_loading()}</LoadingRow>
+        error ? <div className="error">{error}</div> : (
+          <div className={`${SETTINGS_CARD_CLASS_NAME} mt-3`} role="status" aria-label={m.settings_page_loading()} aria-busy="true">
+            <div aria-hidden="true" className="motion-safe:animate-pulse">
+              <div className="mb-4 flex justify-start"><div className="h-6 w-48 rounded-full bg-surface" /></div>
+              <div className="flex items-center justify-between gap-6">
+                <div className="flex-1 space-y-2">
+                  <div className="h-5 w-2/3 rounded-xs bg-surface" />
+                  <div className="h-4 rounded-xs bg-surface" />
+                  <div className="h-4 w-3/4 rounded-xs bg-surface" />
+                </div>
+                <div className="h-6 w-10 shrink-0 rounded-full bg-surface" />
+              </div>
+              <div className="mt-6 h-4 w-44 rounded-xs bg-surface" />
+              <div className="mt-2 h-8 rounded-xs bg-surface" />
+            </div>
+          </div>
+        )
       ) : (
         <>
-        <ProjectLocationCard location={settings.defaultProjectLocation} onSaved={setSettings} />
+        <ProjectLocationCard location={settings.defaultProjectLocation} onSaved={() => void load()} />
         <div className={`${SETTINGS_CARD_CLASS_NAME} mt-3 project-defaults-card [&_.settings-card-head]:justify-between [&_.settings-card-head]:mb-0 [&_.settings-card-head]:pb-3 [&_.settings-card-head_h3]:m-0`}>
           <div className="settings-card-head flex items-center gap-2.5 mb-3">
             <h3>{m.settings_page_git_hub_publishing()}</h3>
@@ -3832,7 +5473,7 @@ function ProjectDefaultsTab({ remote }: { remote: boolean }) {
               {settings.githubAuthenticated ? m.settings_connected_via_github_cli() : m.settings_not_connected()}
             </Badge>
           </div>
-          <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
+          <div className="flex items-center justify-between gap-6 [&_p]:mt-1 [&_p]:mb-0 [&_p]:text-sm [&_p]:leading-relaxed">
             <div>
               <div className="project-default-title text-base font-medium">{m.settings_page_enable_git_hub_syncing_for_new_projects()}</div>
               <p>
@@ -3843,12 +5484,12 @@ function ProjectDefaultsTab({ remote }: { remote: boolean }) {
               type="button"
               checked={settings.githubForNewProjects}
               aria-label={m.settings_page_enable_git_hub_syncing_for_new_projects()}
-              disabled={saving || (!settings.githubAuthenticated && !settings.githubForNewProjects)}
-              onClick={toggle}
+              disabled={!settings.githubAuthenticated && !settings.githubForNewProjects}
+              onClick={() => save.run(workspace, !settings.githubForNewProjects)}
             />
           </div>
           {!settings.githubAuthenticated && (
-            <div className="mt-3.5 pt-3.5 border-t border-t-border-variant">
+            <div className="mt-4">
               <GitHubCliHelp ghInstalled={settings.ghInstalled} remote={remote} onCheck={load} onRun={gh.start} />
             </div>
           )}
@@ -3870,6 +5511,7 @@ function ProjectLocationCard({
   location: string;
   onSaved: (settings: ProjectDefaultsSettings) => void;
 }) {
+  const api = useWorkspace().api;
   const [draft, setDraft] = useState(location);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -3881,7 +5523,7 @@ function ProjectLocationCard({
     if (saving || unchanged) return;
     setSaving(true);
     setError(null);
-    void setDefaultProjectLocation(draft.trim())
+    void api.setDefaultProjectLocation(draft.trim())
       .then(onSaved)
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
       .finally(() => setSaving(false));
@@ -3958,140 +5600,124 @@ function GitHubCliHelp({
   );
 }
 
-/** The Overleaf Git authentication token and session cookie are machine-wide.
- * Which Overleaf *project* a paper pushes to is per-paper, and lives on the
- * .tex tab. */
 function OverleafCard() {
-  const deleteOverleafTokenMutation = useMutation({ mutationFn: deleteOverleafToken });
-  const deleteOverleafSessionMutation = useMutation({ mutationFn: deleteOverleafSession });
-
-  const tokenOptions = getOverleafSettingsQuery();
-  const settings = useQuery(tokenOptions);
-  const hasToken = settings.data?.hasToken ?? null;
-  const hasSession = settings.data?.hasSession ?? null;
-  const patch = (next: Partial<OverleafSettings>) =>
-    setScopedQueryData(tokenOptions.queryKey, {
-      hasToken: hasToken ?? false,
-      hasSession: hasSession ?? false,
-      ...next,
-    });
-  const setHasToken = (value: boolean) => patch({ hasToken: value });
-  const [saving, setSaving] = useState(false);
-  const [actionError, setError] = useState<string | null>(null);
-
-  const error = actionError ?? settings.error?.message;
+  const workspace = useWorkspace();
+  const settings = useQuery(workspace.queries.getOverleafSettingsQuery());
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const [sessionOpen, setSessionOpen] = useState(false);
 
   return (
-    <div className={GIT_SETTINGS_CARD_CLASS_NAME}>
-      <h3>{m.settings_page_overleaf()}</h3>
-      <div className={KV_CLASS_NAME}>
-        <span className="k">{m.settings_page_git_token()}</span>
-        <span className="v">
-          <Badge variant={hasToken ? "success" : "default"}>
-            {hasToken === null ? (error ? m.model_picker_unavailable() : m.common_checking()) : hasToken ? m.settings_saved() : m.settings_not_set()}
-          </Badge>
-        </span>
-      </div>
-      <p className="git-card-helper mt-3.5 mx-0 mb-0 text-sm leading-relaxed text-text">
-        {m.settings_page_with_a_token_saved_a_paper_opened_in()}
-      </p>
-      {hasToken ? (
-        <div className={GIT_CARD_ACTIONS_CLASS_NAME}>
-          <Button
-            disabled={saving}
-            onClick={() => {
-              setSaving(true);
-              setError(null);
-              void deleteOverleafTokenMutation.mutateAsync()
-                .then((s) => setHasToken(s.hasToken))
-                .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-                .finally(() => setSaving(false));
-            }}
-          >
-            {saving ? m.settings_removing() : m.settings_remove_token()}
-          </Button>
+    <>
+      <h2>{m.settings_page_overleaf()}</h2>
+      <p className="mt-1 mb-3 text-sm text-text">{m.settings_overleaf_intro()}</p>
+      <div className={`${SETTINGS_CARD_CLASS_NAME} space-y-5`}>
+        <div>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-base font-medium">{m.settings_overleaf_file_sync()}</span>
+              <Badge variant={settings.data?.hasToken ? "success" : "default"}>
+                {settings.isPending ? m.common_checking() : !settings.data ? m.model_picker_unavailable() : settings.data.hasToken ? m.settings_saved() : m.settings_not_set()}
+              </Badge>
+            </div>
+            {settings.data?.hasToken ? (
+              <Button size="small" onClick={() => mutDeleteOverleafToken.run(workspace)}>
+                {m.remote_disconnect()}
+              </Button>
+            ) : (
+              <Button size="small" disabled={!settings.data} aria-expanded={tokenOpen} onClick={() => setTokenOpen(!tokenOpen)}>
+                {tokenOpen ? m.tour_close() : m.settings_connect()}
+              </Button>
+            )}
+          </div>
+          {tokenOpen && !settings.data?.hasToken && (
+            <div className="mt-3">
+              <p className="mt-0 mb-2 text-sm leading-relaxed text-text">{m.overleaf_token_instructions()}</p>
+              <TokenForm
+                save={(token) => mutSaveOverleafToken.runAsHeadlessPromise(workspace, token, {})}
+                onSaved={() => setTokenOpen(false)}
+                placeholder={m.settings_page_overleaf_git_authentication_token()}
+                createHref="https://www.overleaf.com/user/settings"
+              />
+            </div>
+          )}
         </div>
-      ) : (
-        <TokenForm
-          save={saveOverleafToken}
-          onSaved={(result) => setHasToken(result.hasToken)}
-          placeholder={m.settings_page_overleaf_git_authentication_token()}
-          createHref="https://www.overleaf.com/user/settings"
-        />
-      )}
-      <div className={KV_CLASS_NAME}>
-        <span className="k">{m.settings_page_session_cookie()}</span>
-        <span className="v">
-          <Badge variant={hasSession ? "success" : "default"}>
-            {hasSession === null ? (error ? m.model_picker_unavailable() : m.common_checking()) : hasSession ? m.settings_saved() : m.settings_not_set()}
-          </Badge>
-        </span>
-      </div>
-      <p className="git-card-helper mt-3.5 mx-0 mb-0 text-sm leading-relaxed text-text">
-        {m.settings_page_session_cookie_help()}
-      </p>
-      {hasSession ? (
-        <div className={GIT_CARD_ACTIONS_CLASS_NAME}>
-          <Button
-            disabled={saving}
-            onClick={() => {
-              setSaving(true);
-              setError(null);
-              void deleteOverleafSessionMutation.mutateAsync()
-                .then((s) => patch({ hasSession: s.hasSession }))
-                .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-                .finally(() => setSaving(false));
-            }}
-          >
-            {saving ? m.settings_removing() : m.settings_remove_session()}
-          </Button>
+        <div>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-base font-medium">{m.settings_overleaf_live_sync()}</span>
+              <Badge variant={settings.data?.hasSession ? "success" : "default"}>
+                {settings.isPending ? m.common_checking() : !settings.data ? m.model_picker_unavailable() : settings.data.hasSession ? m.settings_saved() : m.settings_not_set()}
+              </Badge>
+            </div>
+            {settings.data?.hasSession ? (
+              <Button size="small" onClick={() => mutDeleteOverleafSession.run(workspace)}>
+                {m.remote_disconnect()}
+              </Button>
+            ) : (
+              <Button size="small" disabled={!settings.data} aria-expanded={sessionOpen} onClick={() => setSessionOpen(!sessionOpen)}>
+                {sessionOpen ? m.tour_close() : m.settings_connect()}
+              </Button>
+            )}
+          </div>
+          {sessionOpen && !settings.data?.hasSession && (
+            <div className="mt-3">
+              <p className="mt-0 mb-2 text-sm leading-relaxed text-text">{m.overleaf_session_instructions()}</p>
+              <TokenForm
+                save={(session) => mutSaveOverleafSession.runAsHeadlessPromise(workspace, session, null, {})}
+                onSaved={() => setSessionOpen(false)}
+                placeholder={m.overleaf_session_cookie()}
+                createHref="https://www.overleaf.com/project"
+                createLabel={m.overleaf_open_overleaf()}
+              />
+            </div>
+          )}
         </div>
-      ) : (
-        <TokenForm
-          save={(session) => saveOverleafSession(session)}
-          onSaved={(result) => patch({ hasSession: result.hasSession })}
-          placeholder={m.overleaf_session_cookie()}
-          createHref="https://www.overleaf.com/project"
-          createLabel={m.overleaf_open_overleaf()}
-        />
-      )}
-      {error && <div className="error">{error}</div>}
-    </div>
+        {settings.error && <div className="error">{settings.error.message}</div>}
+      </div>
+    </>
   );
 }
 
 // --- git -----------------------------------------------------------------------
 
-function GitTab({
-  project,
-  onProjectUpdate,
-  remote,
-}: {
-  project: Project | null;
-  onProjectUpdate: (project: Project) => void;
-  remote: boolean;
-}) {
-  const setProjectDefaultsMutation = useMutation({ mutationFn: (args: Parameters<typeof setProjectDefaults>) => setProjectDefaults(...args) });
+export function GitTab({ project }: { project: Project }) {
+  const { portalContainer } = useContext(WorkspaceDomContext);
 
-  const statusOptions = { ...getProjectGitStatusQuery(project?.id ?? ""), enabled: Boolean(project) };
-  const statusQuery = useQuery(statusOptions);
-  const gh = useCommandRun();
+  const workspace = useWorkspace();
+  const {
+    getProjectGitStatusQuery,
+    repoAccessQuery,
+    githubAccountQuery,
+    githubOrganizationsQuery,
+  } = workspace.queries;
+
+  const statusQuery = useQuery(getProjectGitStatusQuery(project.id));
   const status = statusQuery.data ?? null;
-  const setStatus = (value: React.SetStateAction<ProjectGitStatus | null>) => {
-    setScopedQueryData(statusOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const [saving, setSaving] = useState(false);
   const [actionError, setError] = useState<string | null>(null);
   const error = actionError ?? statusQuery.error?.message ?? null;
-  const [defaultPromptOpen, setDefaultPromptOpen] = useState(false);
-  const [defaultPromptSaving, setDefaultPromptSaving] = useState(false);
-  const [defaultPromptError, setDefaultPromptError] = useState<string | null>(null);
   const hasGithubRepository = Boolean(status?.github.owner && status.github.repo);
-
-  const load = async () => { await statusQuery.refetch({ cancelRefetch: false }); };
+  const accessQuery = useQuery({
+    ...repoAccessQuery(status?.github.owner ?? "", status?.github.repo ?? ""),
+    enabled: hasGithubRepository && Boolean(status?.github.authenticated) && !status?.github.enabled,
+  });
+  const checkingAccess = hasGithubRepository && !accessQuery.data && !accessQuery.error;
+  const canResumeRepository = hasGithubRepository && Boolean(accessQuery.data?.canPush);
+  const [ownerMenuOpen, setOwnerMenuOpen] = useState(false);
+  const accountQuery = useQuery({ ...githubAccountQuery(), enabled: ownerMenuOpen });
+  const organizationsQuery = useQuery({ ...githubOrganizationsQuery(), enabled: ownerMenuOpen });
+  const githubLogin = accountQuery.data?.login ?? null;
+  const owners = [
+    ...(githubLogin ? [githubLogin] : []),
+    ...(organizationsQuery.data?.organizations ?? []),
+  ];
 
   const syncErrorMessage = (err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
+    // Repository creation names the organization and how to regain access.
+    if (message.startsWith("GitHub denied repository creation")) {
+      return message;
+    }
     if (message.toLowerCase().includes("archived")) {
       return m.settings_github_archived_error();
     }
@@ -4104,128 +5730,103 @@ function GitTab({
     return message;
   };
 
-  const enableSync = () => {
-    if (!project) return;
+  const enableSync = (owner?: string) => {
+    setOwnerMenuOpen(false);
     setSaving(true);
     setError(null);
-    void enableProjectGithub(project.id)
-      .then((result) => {
-        setStatus(result.git);
-        onProjectUpdate(result.project);
-        void queryClient.fetchQuery(getProjectDefaultsQuery())
-          .then((defaults) => {
-            if (!defaults.githubForNewProjects && !defaults.githubDefaultPromptSeen) {
-              setDefaultPromptOpen(true);
-            }
-          })
-          .catch(() => {});
-      })
-      .catch((err) => setError(syncErrorMessage(err)))
-      .finally(() => setSaving(false));
-  };
-
-  const finishDefaultPrompt = (enabled: boolean) => {
-    setDefaultPromptSaving(true);
-    setDefaultPromptError(null);
-    void setProjectDefaultsMutation.mutateAsync([enabled, true])
-      .then(() => setDefaultPromptOpen(false))
-      .catch((err) => setDefaultPromptError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setDefaultPromptSaving(false));
+    mutEnableProjectGithub.runWithOptions(workspace, project.id, owner === githubLogin ? undefined : owner, {
+      onError: (err) => setError(syncErrorMessage(err)),
+      onSettled: () => setSaving(false),
+    });
   };
 
   return (
     <>
-      <h1>{m.settings_page_repository()}</h1>
-      <p className="settings-sub mt-0 mx-0 mb-4.5 text-base leading-relaxed text-text">
-        {m.settings_repository_description({ project: project?.name ?? m.settings_current_project() })}
-      </p>
-      {!project ? (
-        <div className={SETTINGS_CARD_CLASS_NAME}><p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_page_open_a_project_to_inspect_its_repository_and()}</p></div>
-      ) : error && !status ? (
+      {error && !status ? (
         <div className="error">{error}</div>
       ) : !status ? (
-        <LoadingRow>
-          <Spinner /> {m.settings_page_loading()}
-        </LoadingRow>
+        <div className="mt-4 min-h-22" role="status" aria-label={m.settings_page_loading()} aria-busy="true">
+          <div aria-hidden="true" className="motion-safe:animate-pulse">
+            <div className="flex items-center gap-4">
+              <div className="h-4 w-16 rounded-xs bg-surface" />
+              <div className="h-6 w-24 rounded-full bg-surface" />
+            </div>
+            <div className="mt-3.5 h-8 w-48 rounded-xs bg-surface" />
+          </div>
+        </div>
       ) : (
         <>
-          <div className={GIT_SETTINGS_CARD_CLASS_NAME}>
-            <h3>{m.settings_page_local_repository()}</h3>
+          <div className="mt-4 min-h-22">
+            {!status.initialized && <div className="flex flex-wrap gap-2 mt-3.5"><Button variant="primary" onClick={() => mutInitializeProjectGit.runWithOptions(workspace, project.id, { onError: (err) => setError(err instanceof Error ? err.message : String(err)) })}>{m.settings_page_initialize_git()}</Button></div>}
             <div className={KV_CLASS_NAME}>
-              <span className="k">{m.settings_page_path()}</span><span className="v">{status.path}</span>
-              <span className="k">Git</span><span className="v">{status.gitVersion ?? m.onboarding_not_found()}</span>
-              <span className="k">{m.settings_page_state()}</span><span className="v">{status.initialized ? m.settings_git_state({ branch: ltr(status.currentBranch ?? m.settings_detached()), state: status.clean ? m.settings_clean() : m.settings_has_changes() }) : m.settings_not_initialized()}</span>
-              <span className="k">{m.settings_page_baseline()}</span><span className="v">{status.baselineBranch}</span>
-              <span className="k">{m.settings_page_remotes()}</span><span className="v">{status.remotes.length ? status.remotes.map((remote) => `${remote.name}: ${remote.url}`).join(" · ") : m.settings_none()}</span>
-            </div>
-            {!status.initialized && <div className={GIT_CARD_ACTIONS_CLASS_NAME}><Button variant="primary" onClick={() => void initializeProjectGit(project.id).then(setStatus).catch((err) => setError(String(err)))}>{m.settings_page_initialize_git()}</Button></div>}
-          </div>
-          <div className={GIT_SETTINGS_CARD_CLASS_NAME}>
-            <h3>GitHub</h3>
-            <div className={KV_CLASS_NAME}>
-              <span className="k">{m.settings_page_authentication()}</span><span className="v"><Badge variant={status.github.authenticated ? "success" : status.github.ghInstalled ? "warning" : "error"}>{status.github.authenticated ? m.settings_connected_via_github_cli() : m.settings_not_connected()}</Badge></span>
               <span className="k">{m.settings_page_project()}</span><span className="v">{hasGithubRepository ? <><span>{status.github.owner}/{status.github.repo}</span>{!status.github.enabled && <Badge>{m.settings_page_syncing_off()}</Badge>}</> : <Badge>{m.settings_page_local_only()}</Badge>}</span>
               {status.github.enabled && <><span className="k">{m.settings_page_sync()}</span><span className="v">{status.github.syncStatus}</span></>}
             </div>
-            {!status.github.authenticated && (
-              <div className="mt-3.5 pt-3.5 border-t border-t-border-variant">
-                <GitHubCliHelp ghInstalled={status.github.ghInstalled} remote={remote} onCheck={() => load()} onRun={gh.start} />
-              </div>
-            )}
-            <CommandRunTerminal run={gh.run} onComplete={() => void load()} onClose={gh.clear} />
             {status.github.authenticated && !status.github.enabled && (
-              <>
-                <p className="git-card-helper mt-3.5 mx-0 mb-0 text-sm leading-relaxed text-text">
-                  {hasGithubRepository
-                    ? m.settings_use_existing_github_repository()
-                    : m.settings_create_private_github_repository()}
-                </p>
-                <div className={GIT_CARD_ACTIONS_CLASS_NAME}>
-                  {hasGithubRepository && status.github.url && <ButtonLink href={status.github.url} target="_blank" rel="noreferrer">{m.settings_page_open_on_git_hub()} <ExternalLink size={12} /></ButtonLink>}
-                  <Button variant="primary" disabled={saving} onClick={enableSync}>{saving ? m.repository_enabling() : m.repository_enable_syncing()}</Button>
-                </div>
-              </>
+              <div className="flex flex-wrap gap-2 mt-3.5">
+                {hasGithubRepository && status.github.url && <ButtonLink href={status.github.url} target="_blank" rel="noreferrer">{m.settings_page_open_on_git_hub()} <ExternalLink size={12} /></ButtonLink>}
+                <DirectionProvider direction={typeof document !== "undefined" && document.documentElement.dir === "rtl" ? "rtl" : "ltr"}>
+                  <Popover.Root open={ownerMenuOpen} onOpenChange={setOwnerMenuOpen}>
+                    <div className="relative">
+                      {canResumeRepository ? (
+                        <Button variant="primary" disabled={saving || checkingAccess || Boolean(accessQuery.error)} onClick={() => enableSync()}>{saving ? m.repository_enabling() : checkingAccess ? m.common_checking() : m.repository_enable_syncing()}</Button>
+                      ) : (
+                        <Popover.Trigger render={<Button variant="primary" />} disabled={saving || checkingAccess || Boolean(accessQuery.error)}>{saving ? m.repository_enabling() : checkingAccess ? m.common_checking() : m.repository_enable_syncing()} {!checkingAccess && <ChevronDown size={14} />}</Popover.Trigger>
+                      )}
+                      <Popover.Portal container={portalContainer}>
+                        <Popover.Positioner positionMethod="fixed" side="bottom" align="start" sideOffset={8} collisionPadding={16} className="z-50">
+                          <Popover.Popup aria-label={m.settings_github_new_repository_destination()} className="outline-none w-72 max-w-[calc(100vw-2rem)] max-h-64 overflow-y-auto rounded-lg border border-border bg-background p-2 shadow-modal">
+                            <div className="px-2 py-1 text-sm font-medium text-subtext">{m.settings_github_enable_under()}</div>
+                            {hasGithubRepository && <p className="px-2 py-1 m-0 text-sm text-text">{m.settings_create_private_github_repository()}</p>}
+                            {owners.map((owner) => <MenuItem key={owner} onClick={() => enableSync(owner)}>{owner}</MenuItem>)}
+                            {!owners.length && (accountQuery.isFetching || organizationsQuery.isFetching) && (
+                              <div role="status" aria-label={m.settings_page_loading()} aria-busy="true" className="px-2 py-2">
+                                <div aria-hidden="true" className="space-y-3 motion-safe:animate-pulse">
+                                  <div className="h-4 w-28 rounded-xs bg-surface" />
+                                  <div className="h-4 w-36 rounded-xs bg-surface" />
+                                </div>
+                              </div>
+                            )}
+                            {(accountQuery.error || organizationsQuery.error || !githubLogin && !accountQuery.isFetching) && (
+                              <div className="px-2 py-1 text-sm text-text">
+                                <p className="m-0">{accountQuery.error?.message ?? organizationsQuery.error?.message ?? m.settings_github_account_unavailable()}</p>
+                                <Button size="small" className="mt-2" onClick={() => { void accountQuery.refetch(); void organizationsQuery.refetch(); }}>{m.app_retry()}</Button>
+                              </div>
+                            )}
+                          </Popover.Popup>
+                        </Popover.Positioner>
+                      </Popover.Portal>
+                    </div>
+                  </Popover.Root>
+                </DirectionProvider>
+                {accessQuery.error && (
+                  <div className="basis-full text-sm text-text">
+                    <p className="mt-2 mb-0">{accessQuery.error.message}</p>
+                    <Button size="small" className="mt-2" onClick={() => void accessQuery.refetch()}>{m.app_retry()}</Button>
+                  </div>
+                )}
+              </div>
             )}
             {status.github.enabled && (
               <>
                 <p className="git-card-helper mt-3.5 mx-0 mb-0 text-sm leading-relaxed text-text">
                   {m.settings_page_disabling_syncing_stops_automatic_pushes_compute_continues_to()}
                 </p>
-                <div className={GIT_CARD_ACTIONS_CLASS_NAME}>
+                <div className="flex flex-wrap gap-2 mt-3.5">
                   {status.github.url && <ButtonLink href={status.github.url} target="_blank" rel="noreferrer">{m.settings_page_open_on_git_hub()} <ExternalLink size={12} /></ButtonLink>}
-                  <Button disabled={saving} onClick={() => { setSaving(true); void disableProjectGithub(project.id).then((result) => { setStatus(result.git); onProjectUpdate(result.project); }).catch((err) => setError(err instanceof Error ? err.message : String(err))).finally(() => setSaving(false)); }}>{saving ? m.repository_updating() : m.repository_disable_syncing()}</Button>
+                  <Button disabled={saving} onClick={() => {
+                    setSaving(true);
+                    mutDisableProjectGithub.runWithOptions(workspace, project.id, {
+                      onError: (err) => setError(err instanceof Error ? err.message : String(err)),
+                      onSettled: () => setSaving(false),
+                    });
+                  }}>{saving ? m.repository_updating() : m.repository_disable_syncing()}</Button>
                 </div>
               </>
             )}
           </div>
-          <OverleafCard />
           {error && <div className="error">{syncErrorMessage(error)}</div>}
         </>
-      )}
-      {defaultPromptOpen && (
-        <div className="modal-backdrop fixed inset-0 bg-modal-backdrop-light flex items-start justify-center pt-[var(--modal-top)] px-4 pb-6 overflow-y-auto z-100" onClick={() => finishDefaultPrompt(false)}>
-          <div
-            className="modal max-w-[94vw] max-h-[calc(100vh_-_var(--modal-top)_-_48px)] overflow-y-auto bg-background border border-border rounded-xl shadow-modal p-6 [&_h2]:mt-0 [&_h2]:mx-0 [&_h2]:mb-3.5 [&_h2]:text-xl github-default-modal w-110 [&_>_p]:m-0 [&_>_p]:text-sm [&_>_p]:leading-relaxed [&_>_p]:text-text [&_>_.error]:mt-3.5"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="github-default-title"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <h2 id="github-default-title">{m.settings_page_make_git_hub_syncing_the_default()}</h2>
-            <p>
-              {m.settings_page_this_is_useful_when_collaborators_follow_project_changes()}
-            </p>
-            {defaultPromptError && <div className="error">{defaultPromptError}</div>}
-            <div className="github-default-actions flex justify-end gap-2.5 mt-5.5">
-              <Button disabled={defaultPromptSaving} onClick={() => finishDefaultPrompt(false)}>
-                {m.settings_page_not_now()}
-              </Button>
-              <Button variant="primary" disabled={defaultPromptSaving} onClick={() => finishDefaultPrompt(true)}>
-                {defaultPromptSaving ? m.common_saving() : m.settings_make_default()}
-              </Button>
-            </div>
-          </div>
-        </div>
       )}
     </>
   );
@@ -4255,6 +5856,12 @@ type MoveState =
   | { kind: "error"; message: string };
 
 function StorageTab() {
+  const { showConfirmDialog } = useWorkspace().dialogs;
+
+  const { getDataDirQuery } = useWorkspace().queries;
+  const { onDataDirMove } = useWorkspace().events;
+  const { validateDataDir, moveDataDir } = useWorkspace().api;
+
   const settingsOptions = getDataDirQuery();
   const settingsQuery = useQuery(settingsOptions);
   const settings = settingsQuery.data ?? null;
@@ -4317,21 +5924,21 @@ function StorageTab() {
     e.preventDefault();
     if (move.kind === "moving" || !trimmed || unchanged) return;
     setError(null);
-    // Confirm — this relocates all projects' data. Same-disk moves are atomic;
-    // cross-disk moves copy and leave the old folder for you to remove.
-    if (
-      !window.confirm(m.storage_move_confirm({ path: ltr(trimmed) }))
-    )
-      return;
-    setMove({ kind: "moving", phase: "preparing", copied: 0, total: validation?.treeBytes ?? 0 });
-    try {
-      await moveDataDir(trimmed);
-      // 202 accepted — progress/done arrive over SSE. Nothing else to do here.
-    } catch (err) {
-      // 409 in-flight guard or a validation error surfaces here.
-      setMove({ kind: "idle" });
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    showConfirmDialog({
+      title: m.storage_move_here(),
+      description: m.storage_move_confirm({ path: ltr(trimmed) }),
+      confirmLabel: m.storage_move_here(),
+      onCancel: "close",
+      onConfirm: async () => {
+        setMove({ kind: "moving", phase: "preparing", copied: 0, total: validation?.treeBytes ?? 0 });
+        try {
+          await moveDataDir(trimmed);
+        } catch (err) {
+          setMove({ kind: "idle" });
+          throw err;
+        }
+      },
+    });
   }
 
   return (
@@ -4445,13 +6052,12 @@ function StorageTab() {
 
 // --- instances ---------------------------------------------------------------
 
-const isLive = (status: string) => status === "running" || status === "starting";
 
 /** Runtime: live instances show elapsed-so-far, finished ones total duration.
  *  Both start at submission time, so provisioning/queue time is included —
  *  that's the span the provider bills for. */
 function runtimeLabel(inst: Run): string {
-  if (isLive(inst.status)) return fmtDuration(Date.now() - inst.createdAt);
+  if (runActive(inst.status)) return fmtDuration(Date.now() - inst.createdAt);
   if (inst.endedAt) return fmtDuration(inst.endedAt - inst.createdAt);
   return "—";
 }
@@ -4463,7 +6069,7 @@ function InstancesTable({ instances, emptyLabel }: { instances: Run[]; emptyLabe
   }
   return (
     <div className="instances-table-wrap overflow-x-auto">
-      <table className="runs-table w-full border-collapse bg-background text-base [&_th]:text-start [&_th]:text-text [&_th]:text-sm [&_th]:font-medium [&_th]:py-2 [&_th]:px-3 [&_th]:border-b [&_th]:border-b-border [&_th]:sticky [&_th]:top-0 [&_th]:bg-background [&_th]:z-1 [&_td]:py-2 [&_td]:px-3 [&_td]:border-b [&_td]:border-b-divider-faint [&_td]:whitespace-nowrap [&_tr:last-child_td]:border-b-0 [&_tr.clickable]:cursor-pointer [&_tr.clickable:hover_td]:bg-canvas">
+      <table className="runs-table w-full border-collapse bg-background text-base [&_th]:text-start [&_th]:text-text [&_th]:text-sm [&_th]:font-medium [&_th]:py-2 [&_th]:px-3 [&_th]:border-b [&_th]:border-b-border [&_th]:sticky [&_th]:top-0 [&_th]:bg-background [&_th]:z-1 [&_td]:py-2 [&_td]:px-3 [&_td]:border-b [&_td]:border-b-divider-faint [&_td]:whitespace-nowrap [&_tr:last-child_td]:border-b-0 [&_tr.clickable]:cursor-pointer [&_tr.clickable:hover_td]:bg-surface">
         <thead>
           <tr>
             <th>{m.settings_page_backend()}</th>
@@ -4484,16 +6090,17 @@ function InstancesTable({ instances, emptyLabel }: { instances: Run[]; emptyLabe
                   <span className="backend-cell inline-flex items-center gap-0.5">
                     <BackendBadge backend={inst.backend} />
                     {url && (
-                      <IconButtonLink size="small"
-                        href={url}
-                        target="_blank"
-                        rel="noreferrer"
-                        title={m.settings_page_open_job_page()}
-                        aria-label={m.settings_page_open_job_page()}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <ExternalLink size={12} />
-                      </IconButtonLink>
+                      <Tooltip interactive content={m.settings_page_open_job_page()}>
+                        <IconButtonLink size="small"
+                          href={url}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label={m.settings_page_open_job_page()}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <ExternalLink size={12} />
+                        </IconButtonLink>
+                      </Tooltip>
                     )}
                   </span>
                 </td>
@@ -4506,7 +6113,7 @@ function InstancesTable({ instances, emptyLabel }: { instances: Run[]; emptyLabe
                   )}
                 </td>
                 <td>
-                  <StatusBadge status={runDisplayStatus(inst)} />
+                  <StatusBadge {...runDisplay(inst)} className="flex" />
                 </td>
                 <td>{timeAgo(inst.createdAt)}</td>
                 <td>{runtimeLabel(inst)}</td>
@@ -4520,6 +6127,8 @@ function InstancesTable({ instances, emptyLabel }: { instances: Run[]; emptyLabe
 }
 
 function ComputeActivity({ projectId, onViewHistory }: { projectId?: string; onViewHistory: () => void }) {
+  const { listRunsQuery } = useWorkspace().queries;
+
   const query = useQuery({ ...listRunsQuery(projectId ?? ""), enabled: Boolean(projectId), subscribed: Boolean(projectId) });
   const instances = projectId ? query.data ?? (query.error ? [] : null) : [];
   const error = query.error?.message;
@@ -4536,12 +6145,12 @@ function ComputeActivity({ projectId, onViewHistory }: { projectId?: string; onV
   const load = () => { if (projectId) void query.refetch(); };
 
   const byRecent = (a: Run, b: Run) => b.createdAt - a.createdAt;
-  const running = instances?.filter((i) => isLive(i.status)).sort(byRecent);
-  const past = instances?.filter((i) => !isLive(i.status)).sort(byRecent);
+  const running = instances?.filter((i) => runActive(i.status)).sort(byRecent);
+  const past = instances?.filter((i) => !runActive(i.status)).sort(byRecent);
 
   return (
-    <section className="compute-activity [&_.count-badge]:inline-flex [&_.count-badge]:items-center [&_.count-badge]:justify-center [&_.count-badge]:min-w-4.5 [&_.count-badge]:h-4.5 [&_.count-badge]:py-0 [&_.count-badge]:px-[5px] [&_.count-badge]:rounded-md [&_.count-badge]:bg-canvas [&_.count-badge]:border [&_.count-badge]:border-border [&_.count-badge]:text-xs [&_.count-badge]:font-medium [&_.count-badge]:text-text mt-5.5 mx-0 mb-8">
-      <div className="compute-activity-head flex items-start justify-between gap-5 mb-3.5 [&_h2]:flex [&_h2]:items-center [&_h2]:gap-2 [&_h2]:m-0 [&_h2]:text-lg [@media((max-width:_640px))]:items-stretch [@media((max-width:_640px))]:flex-col">
+    <section className="compute-activity [&_.count-badge]:inline-flex [&_.count-badge]:items-center [&_.count-badge]:justify-center [&_.count-badge]:min-w-4.5 [&_.count-badge]:h-4.5 [&_.count-badge]:py-0 [&_.count-badge]:px-1 [&_.count-badge]:rounded-md [&_.count-badge]:bg-surface [&_.count-badge]:border [&_.count-badge]:border-border [&_.count-badge]:text-xs [&_.count-badge]:font-medium [&_.count-badge]:text-text mt-5.5 mx-0 mb-8">
+      <div className="compute-activity-head flex flex-wrap items-start justify-between gap-x-5 gap-y-2 mb-3.5 [&_h2]:flex [&_h2]:items-center [&_h2]:gap-2 [&_h2]:m-0 [&_h2]:text-lg [@media((max-width:_640px))]:items-stretch [@media((max-width:_640px))]:flex-col">
         <div>
           <h2>
             {m.settings_page_running_instances()}
@@ -4568,6 +6177,8 @@ function ComputeActivity({ projectId, onViewHistory }: { projectId?: string; onV
 }
 
 function InstanceHistory({ projectId, onBack }: { projectId?: string; onBack: () => void }) {
+  const { listRunsQuery } = useWorkspace().queries;
+
   const query = useQuery({ ...listRunsQuery(projectId ?? ""), enabled: Boolean(projectId), subscribed: Boolean(projectId) });
   const instances = projectId ? query.data ?? (query.error ? [] : null) : [];
   const error = query.error?.message;
@@ -4586,8 +6197,8 @@ function InstanceHistory({ projectId, onBack }: { projectId?: string; onBack: ()
       <button type="button" className="settings-back inline-flex items-center gap-1.5 mt-0 mx-0 mb-4.5 text-subtext text-sm font-medium [&:hover]:text-text" onClick={onBack}>
         <ArrowLeft size={14} /> {m.settings_page_back_to_compute()}
       </button>
-      <div className="settings-head-row flex items-center justify-between gap-2.5 [&_h1]:m-0">
-        <h1>{m.settings_page_instance_history()}</h1>
+      <div className="settings-head-row flex items-center justify-between gap-2.5 [&_h2]:m-0">
+        <h2>{m.settings_page_instance_history()}</h2>
         <Button size="small" onClick={load} disabled={refreshing}>
           <RefreshCw size={12} className={refreshing ? "animate-[spin_0.9s_linear_infinite]" : ""} /> {m.settings_page_refresh()}
         </Button>
@@ -4604,51 +6215,308 @@ function InstanceHistory({ projectId, onBack }: { projectId?: string; onBack: ()
 
 // --- embedded view -----------------------------------------------------------
 
-type SettingsNavItem = {
+type SettingsTabItem = {
   id: Tab;
   label: () => string;
-  icon: React.ReactNode;
   activeTabs: Tab[];
 };
 
-const SETTINGS_SECTIONS: Tab[] = ["projects", "harnesses", "storage"];
-
-/** Primary rail entries. Configuration sections share the Settings entry. */
-export const SETTINGS_NAV: SettingsNavItem[] = [
-  {
-    id: "compute",
-    label: m.settings_page_compute,
-    icon: <Cpu size={15} />,
-    activeTabs: ["compute", "instances"],
-  },
-  { id: "environment", label: m.settings_page_environment, icon: <SquareTerminal size={15} />, activeTabs: ["environment"] },
-  {
-    id: "settings",
-    label: m.settings_page_settings,
-    icon: <Settings size={15} />,
-    activeTabs: ["settings", ...SETTINGS_SECTIONS],
-  },
+const SETTINGS_TABS: SettingsTabItem[] = [
+  { id: "settings", label: m.settings_page_settings, activeTabs: ["settings", "storage"] },
+  { id: "agents", label: m.settings_page_harnesses, activeTabs: ["agents"] },
+  { id: "compute", label: m.settings_page_compute, activeTabs: ["compute", "openresearch", "instances"] },
+  { id: "integrations", label: m.settings_page_integrations, activeTabs: ["integrations"] },
+  { id: "environment", label: m.settings_page_environment, activeTabs: ["environment"] },
 ];
 
-function isSettingsSection(tab: Tab): boolean {
-  return SETTINGS_SECTIONS.includes(tab);
+export function SettingsHeader({ active, onSelect, leading }: { active: Tab; onSelect: (tab: Tab) => void; leading: ReactNode }) {
+  return (
+    <header className="mx-auto flex w-full max-w-readable shrink-0 flex-col gap-2 px-8 pt-2">
+      <div className="flex items-center gap-2">
+        {leading}
+        <h1 tabIndex={-1} className="m-0 text-3xl font-semibold text-text">{m.settings_page_settings()}</h1>
+      </div>
+      <div
+        role="tablist"
+        aria-label={m.settings_page_settings()}
+        className="flex items-center gap-1 overflow-x-auto border-b border-border py-1 [scrollbar-width:none]"
+        onKeyDown={navigateKeyboardRow}
+      >
+        {SETTINGS_TABS.map((item) => {
+          const selected = item.activeTabs.includes(active);
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              tabIndex={selected ? 0 : -1}
+              data-keyboard-horizontal-item
+              className={cn("relative inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-md px-3 text-sm hover:text-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2", selected ? "font-medium text-text after:absolute after:inset-x-3 after:-bottom-1.25 after:h-0.5 after:bg-text" : "text-subtext")}
+              onClick={() => onSelect(item.id)}
+            >
+              {item.label()}
+            </button>
+          );
+        })}
+      </div>
+    </header>
+  );
+}
+
+/** One project's name, folder, GitHub publishing and deletion. */
+/** A text setting saved when it loses focus or on Enter; empty follows the default the placeholder shows. */
+function DefaultedInput({ label, value, placeholder, onCommit }: { label: string; value: string; placeholder: string; onCommit: (value: string) => void }) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const commit = () => {
+    if (draft.trim() !== value) onCommit(draft.trim());
+  };
+  return (
+    <label className="flex flex-col gap-1 text-sm text-subtext">
+      {label}
+      <Input
+        value={draft}
+        placeholder={placeholder}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => { if (event.key === "Enter") commit(); }}
+        autoComplete="off"
+        spellCheck={false}
+      />
+    </label>
+  );
+}
+
+const SLURM_FIELDS = [
+  { key: "account", label: m.settings_page_account },
+  { key: "partition", label: m.settings_page_partition },
+  { key: "qos", label: m.settings_slurm_qos },
+] as const;
+
+/**
+ * The project's own `#SBATCH` defaults and Kubernetes namespace, shown once its runs go
+ * to that backend, or while it still holds values for one.
+ */
+function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeSettings; settings: ProjectSettings; save: (edit: ProjectSettingsEdit) => void }) {
+  const { getK8sSettingsQuery, getSlurmSettingsQuery } = useWorkspace().queries;
+  const own = settings.slurm ?? {};
+  const backend = (compute.projectDefault ?? machineDefault(compute)).backend;
+  const showSlurm = backend === "slurm" || Object.keys(own).length > 0;
+  const showK8s = backend === "k8s" || settings.k8sNamespace !== undefined;
+  const slurm = useQuery({ ...getSlurmSettingsQuery(), enabled: showSlurm });
+  const k8s = useQuery({ ...getK8sSettingsQuery(), enabled: showK8s });
+
+  const machineSlurm = SLURM_FIELDS.flatMap(({ key, label }) => slurm.data?.[key] ? [`${label()} ${slurm.data[key]}`] : []);
+  return (
+    <>
+      {showSlurm && slurm.data && (
+        <ProjectSettingRow
+          title={TARGET_LABELS.slurm()}
+          own={Object.keys(own).length > 0}
+          defaultValue={machineSlurm.length > 0 ? new Intl.ListFormat(getLocale(), { type: "unit" }).format(machineSlurm) : m.settings_page_cluster_default()}
+          onReset={() => save({ slurm: {} })}
+        >
+          <div className="flex w-72 max-w-full flex-col gap-2">
+            {SLURM_FIELDS.map(({ key, label }) => (
+              <DefaultedInput
+                key={key}
+                label={label()}
+                value={own[key] ?? ""}
+                placeholder={slurm.data?.[key] ?? m.settings_page_cluster_default()}
+                onCommit={(value) => save({ slurm: { ...own, [key]: value || undefined } })}
+              />
+            ))}
+          </div>
+        </ProjectSettingRow>
+      )}
+      {showK8s && k8s.data && (
+        <ProjectSettingRow
+          title={TARGET_LABELS.k8s()}
+          own={settings.k8sNamespace !== undefined}
+          defaultValue={k8s.data.namespace}
+          onReset={() => save({ k8sNamespace: null })}
+        >
+          <div className="w-72 max-w-full">
+            <DefaultedInput
+              label={m.settings_page_namespace()}
+              value={settings.k8sNamespace ?? ""}
+              placeholder={k8s.data.namespace}
+              onCommit={(value) => save({ k8sNamespace: value || null })}
+            />
+          </div>
+        </ProjectSettingRow>
+      )}
+    </>
+  );
+}
+
+/** What new chats and runs in the project start with; each follows the default until the project sets its own. */
+function ProjectDefaults({ project, onOpenAgents }: { project: Project; onOpenAgents: () => void }) {
+  const workspace = useWorkspace();
+  const { getComputeSettingsQuery, getProjectSettingsQuery, getUiStateQuery, getHarnessesQuery } = workspace.queries;
+
+  const compute = useQuery(getComputeSettingsQuery(project.id));
+  const settings = useQuery(getProjectSettingsQuery(project.id));
+  const { data: uiState } = useQuery(getUiStateQuery());
+  const { data: harnesses = [] } = useQuery(getHarnessesQuery());
+  const lit = useProjectLitSources(project.id);
+  const failed = compute.error ?? settings.error ?? lit.error;
+  if (!compute.data || !settings.data || !lit.sources) {
+    return failed
+      ? <div className="error">{failed.message}</div>
+      : <LoadingRow><Spinner /> {m.settings_page_loading()}</LoadingRow>;
+  }
+
+  const agent = settings.data.agent ?? null;
+  const shownAgent = agent ?? uiState?.preferredAgent ?? null;
+  const agentHarness = selectionHarness(harnesses, shownAgent);
+  const reasoning = reasoningFor(agentHarness, shownAgent?.model);
+  const machineSources = LIT_SOURCES.filter((source) => !lit.sources.machineOff.includes(source)).map((source) => LIT_SOURCE_NAME[source]);
+  const save = (edit: ProjectSettingsEdit) =>
+    mutUpdateProjectSettings.runAsHeadlessPromise(workspace, project.id, edit, {}).catch(showSaveError);
+  return (
+    <>
+      <ProjectComputeDefault settings={compute.data} project={project} title={m.workspace_default_compute()} />
+      <ProjectClusterDefaults compute={compute.data} settings={settings.data} save={(edit) => void save(edit)} />
+      <ProjectSettingRow
+        title={m.project_settings_agent_title()}
+        own={agent !== null}
+        defaultValue={m.project_settings_agent_last_used()}
+        onReset={() => void save({ agent: null })}
+      >
+        <ModelPicker
+          value={shownAgent}
+          onSelect={(selection) => void save({ agent: selection })}
+          onOpenSettings={onOpenAgents}
+          reasoningChoices={agentHarness?.agentReady ? reasoning.choices : []}
+          defaultReasoningId={reasoning.defaultId}
+          onSelectReasoning={(id) => { if (shownAgent) void save({ agent: { ...shownAgent, reasoningLevel: id } }); }}
+        />
+      </ProjectSettingRow>
+      <ProjectSettingRow
+        title={m.project_settings_lit_title()}
+        own={lit.sources.own}
+        defaultValue={machineSources.length > 0 ? new Intl.ListFormat(getLocale(), { type: "conjunction" }).format(machineSources) : m.project_settings_lit_none()}
+        onReset={() => void save({ disabledLitSources: null })}
+      >
+        <div className="w-56 rounded-lg border border-border p-1">
+          <LitSourcesList
+            disabled={lit.sources.disabled}
+            onToggle={(source) => {
+              const next = lit.sources.disabled.includes(source) ? lit.sources.disabled.filter((off) => off !== source) : [...lit.sources.disabled, source];
+              const followsDefault = next.length === lit.sources.machineOff.length && next.every((off) => lit.sources.machineOff.includes(off));
+              void save({ disabledLitSources: followsDefault ? null : next });
+            }}
+          />
+        </div>
+      </ProjectSettingRow>
+    </>
+  );
+}
+
+function ProjectSettings({ project, onRemoved, onOpenAgents }: { project: Project; onRemoved: () => void; onOpenAgents: () => void }) {
+  const workspace = useWorkspace();
+  const revealLabel = useFileManagerLabel();
+  const nameId = useId();
+  const deleteRef = useRef<HTMLButtonElement>(null);
+
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const name = draft ?? project.name;
+  const trimmed = name.trim();
+  const changed = trimmed !== "" && trimmed !== project.name;
+
+  const rename = () => {
+    if (!changed || saving) return;
+    setSaving(true);
+    setError(null);
+    mutUpdateProject.runWithOptions(workspace, project.id, { name: trimmed }, {
+      onSuccessUi: () => setDraft(null),
+      onError: (err) => setError(err instanceof Error ? err.message : String(err)),
+      onSettled: () => setSaving(false),
+    });
+  };
+  const setIcon = (icon: ProjectIcon | null) => {
+    setError(null);
+    mutUpdateProject.runWithOptions(workspace, project.id, { icon }, {
+      onError: (err) => setError(err instanceof Error ? err.message : String(err)),
+    });
+  };
+  const reveal = () => {
+    void workspace.api.revealFileInManager(project.id, ".").catch((err: unknown) => showAlert(err instanceof Error ? err.message : String(err), "error"));
+  };
+
+  return (
+    <>
+      <h1 tabIndex={-1}>{m.sidebar_project_settings()}</h1>
+      <div className="settings-stack mt-4.5">
+        <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+          <div className={SETTINGS_CARD_CLASS_NAME}>
+            <form className={`${PROJECT_DEFAULT_ROW_CLASS_NAME} flex-wrap gap-y-2`} onSubmit={(event) => { event.preventDefault(); rename(); }}>
+              <label htmlFor={nameId} className="project-default-title text-base font-medium">{m.new_project_form_project_name()}</label>
+              <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
+                <ProjectIconButton project={project} name={name} onChange={setIcon} disabled={saving} />
+                <Input id={nameId} value={name} disabled={saving} onChange={(event) => setDraft(event.target.value)} className="w-72 min-w-0" />
+                <Button type="submit" disabled={!changed || saving}>{saving && <Spinner />}{m.common_save()}</Button>
+              </div>
+            </form>
+            {error && <p role="alert" className="mt-2 mb-0 text-sm text-accent-red">{error}</p>}
+            <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
+              <div className="min-w-0">
+                <div className="project-default-title text-base font-medium">{m.sidebar_source_folder()}</div>
+                <p dir="auto" className="break-all">{project.repoPath}</p>
+              </div>
+              <Button type="button" className="shrink-0" onClick={reveal}>{revealLabel}</Button>
+            </div>
+          </div>
+        </section>
+        <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+          <h2>{m.project_settings_defaults_heading()}</h2>
+          <p className="mt-0 mb-3 text-base leading-relaxed text-text">{m.project_settings_defaults_note()}</p>
+          <div className={SETTINGS_CARD_CLASS_NAME}><ProjectDefaults project={project} onOpenAgents={onOpenAgents} /></div>
+        </section>
+        <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+          <h2>{m.settings_page_git_hub_publishing()}</h2>
+          <div className={cn(SETTINGS_CARD_CLASS_NAME, "mt-3 [&>:first-child]:mt-0")}><GitTab project={project} /></div>
+        </section>
+        <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+          <ProjectInstructionsSection project={project} />
+        </section>
+        <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+          <ProjectSlackSection project={project} />
+        </section>
+        <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+          <div className={SETTINGS_CARD_CLASS_NAME}>
+            <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
+              <div className="project-default-title text-base font-medium">{m.projects_home_delete_project_action()}</div>
+              <Button type="button" variant="danger" ref={deleteRef} className="shrink-0" onClick={() => confirmDeleteProject(workspace, project, deleteRef, onRemoved)}>
+                {m.projects_home_delete_project_action()}
+              </Button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </>
+  );
 }
 
 /** One settings section's content, shown in the middle pane in place of chat. */
 export function SettingsView({
   tab,
   project,
-  onProjectUpdate,
   onSelectTab,
+  onProjectRemoved,
   remote = false,
 }: {
   tab: Tab;
   project: Project | null;
-  onProjectUpdate: (project: Project) => void;
   onSelectTab: (tab: Tab) => void;
+  onProjectRemoved: () => void;
   remote?: boolean;
 }) {
-  const showsSettings = tab === "settings" || isSettingsSection(tab);
+  const showsSettings = tab === "settings" || tab === "storage";
   const sectionRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const section = sectionRef.current;
@@ -4669,43 +6537,56 @@ export function SettingsView({
   }, [tab, project?.id]);
 
   return (
-    <div className="settings-view max-w-readable my-0 mx-auto pt-6 px-8 pb-15 [&_h1]:mt-0 [&_h1]:mx-0 [&_h1]:mb-1.5 [&_h1]:text-3xl [&_>_.error]:text-accent-red [&_>_.error]:text-base [&_>_.error]:whitespace-pre-wrap [&_>_.error]:mt-0 [&_>_.error]:mx-0 [&_>_.error]:mb-3">
+    <div className="settings-view max-w-readable my-0 mx-auto pt-4 px-8 pb-15 [&_h1]:mt-0 [&_h1]:mx-0 [&_h1]:mb-1.5 [&_h1]:text-3xl [&_>_.error]:text-accent-red [&_>_.error]:text-base [&_>_.error]:whitespace-pre-wrap [&_>_.error]:mt-0 [&_>_.error]:mx-0 [&_>_.error]:mb-3">
       {showsSettings && (
+        <div className="settings-stack">
+          <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+            <AppearanceTab />
+          </section>
+          {!remote && (
+            <section ref={tab === "storage" ? sectionRef : undefined} className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+              <StorageTab />
+            </section>
+          )}
+          <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+            <TelemetryTab />
+          </section>
+          {!remote && (
+            <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+              <UpdatesTab />
+            </section>
+          )}
+        </div>
+      )}
+      {tab === "project" && project && <ProjectSettings key={project.id} project={project} onRemoved={onProjectRemoved} onOpenAgents={() => onSelectTab("agents")} />}
+      {tab === "agents" && (
         <>
-          <h1>{m.settings_page_settings()}</h1>
+          <p className="mt-0 mx-0 mb-5 text-base leading-relaxed text-text">{m.settings_agents_intro()}</p>
           <div className="settings-stack mt-4.5">
             <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-              <AppearanceTab />
+              <AgentsTab remote={remote} onOpenEnvVar={(name) => { pendingEnvFocus = name; onSelectTab("environment"); }} />
             </section>
-            <section ref={tab === "projects" ? sectionRef : undefined} className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-              <ProjectDefaultsTab remote={remote} />
-            </section>
-            <section ref={tab === "harnesses" ? sectionRef : undefined} className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-              <HarnessesTab remote={remote} />
-            </section>
-            {!remote && (
-              <section ref={tab === "storage" ? sectionRef : undefined} className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-                <StorageTab />
-              </section>
-            )}
             <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-              <TelemetryTab />
+              <h2>{m.skills_tab_customize()}</h2>
+              <p className="mt-0 mx-0 mb-5 text-base leading-relaxed text-text">{m.skills_overview_description()}</p>
+              <SkillsTab />
             </section>
-            {project && (
-              <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-                <ProjectInstructionsSection project={project} />
-              </section>
-            )}
-            {project && (
-              <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-                <ProjectSlackSection project={project} />
-              </section>
-            )}
-            {!remote && (
-              <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-                <UpdatesTab />
-              </section>
-            )}
+          </div>
+        </>
+      )}
+      {tab === "integrations" && (
+        <>
+          <p className="mt-0 mx-0 mb-5 text-base leading-relaxed text-text">{m.settings_integrations_intro()}</p>
+          <div className="settings-stack mt-4.5">
+            <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+              <GithubSettings remote={remote} />
+            </section>
+            <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+              <OverleafCard />
+            </section>
+            <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
+              <SlackGlobalSettings />
+            </section>
           </div>
         </>
       )}
@@ -4717,22 +6598,17 @@ export function SettingsView({
           remote={remote}
         />
       )}
+      {tab === "openresearch" && (
+        <>
+          <button type="button" className="settings-back mb-6 inline-flex items-center gap-2 text-sm font-medium text-subtext hover:text-text" onClick={() => onSelectTab("compute")}><ArrowLeft size={16} /> {m.settings_page_back_to_compute()}</button>
+          <h2>OpenResearch</h2>
+          <div className="mt-6 font-sans text-base text-text"><OpenResearchSection remote={remote} /></div>
+        </>
+      )}
       {tab === "instances" && (
         <InstanceHistory projectId={project?.id} onBack={() => onSelectTab("compute")} />
       )}
-      {tab === "environment" && (
-        <>
-          <h1>{m.settings_page_environment()}</h1>
-          <EnvVarsSection />
-        </>
-      )}
-      {tab === "git" && (
-        <GitTab
-          project={project}
-          onProjectUpdate={onProjectUpdate}
-          remote={remote}
-        />
-      )}
+      {tab === "environment" && <EnvVarsSection project={project} />}
     </div>
   );
 }

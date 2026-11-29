@@ -102,16 +102,21 @@ fn flush_window() -> Duration {
 /// anonymous install id stays per-install rather than travelling with an agent
 /// box's data snapshot. Beyond telemetry, this is the one file for user-level
 /// config: the data-dir/compute defaults and the onboarding researcher profile.
-/// Modeled on `K8sSettings`. Unknown fields on older files parse fine and are
-/// dropped on the next save.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_zoom_percent: Option<i32>,
+    #[serde(default)]
+    pub acp_harnesses: Vec<crate::local::acp::Definition>,
     #[serde(default)]
     pub ssh: crate::config::SshSettings,
     /// Random anonymous id (uuid v4), generated once on first enabled run.
     #[serde(default)]
     pub install_id: Option<String>,
+    /// The download page's click id, looked up once when the install id is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_click_id: Option<String>,
     /// Set by `orx telemetry off`. `Some(true)` = user opted out persistently.
     #[serde(default)]
     pub telemetry_disabled: Option<bool>,
@@ -160,6 +165,9 @@ pub(crate) struct Settings {
     /// Whether the one-time post-publication default prompt has been answered.
     #[serde(default)]
     pub github_default_prompt_seen: Option<bool>,
+    /// Whether the user confirmed Claude full access on this machine while orx runs as root.
+    #[serde(default)]
+    pub claude_root_full_access: Option<bool>,
     /// Literature sources the user turned off (Settings → Literature sources).
     /// Values are `LitSource::as_str()` names; empty = all sources enabled, so a
     /// source added later defaults to enabled. Enforced by discovery and paper reading.
@@ -170,6 +178,10 @@ pub(crate) struct Settings {
     /// place; only the silent apply stops.
     #[serde(default)]
     pub auto_update: Option<bool>,
+    /// Raw, so a channel added by a newer orx reads as this build's channel
+    /// instead of making the whole file unreadable.
+    #[serde(default)]
+    update_channel: Option<serde_json::Value>,
     /// Surfaces whose `first_action` event has already been sent, so a restart
     /// cannot re-report a later action as the user's first one.
     #[serde(default)]
@@ -184,8 +196,16 @@ pub(crate) struct Settings {
     /// — both on — via the outer `#[serde(default)]` on `Settings::slack_events`.
     #[serde(default)]
     pub slack_events: SlackEventSettings,
+    /// Language the dashboard last reported it is displaying (e.g. `zh-CN`).
+    #[serde(default)]
+    pub dashboard_locale: Option<String>,
     #[serde(default)]
     harness_snapshot: Option<harness::InitialSnapshot>,
+    #[serde(default)]
+    acp_harness_snapshot: Option<harness::InitialSnapshot>,
+    /// Fields from a newer orx, kept across this version's saves.
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A paper the user linked to their researcher profile.
@@ -195,6 +215,9 @@ pub(crate) struct ProfilePaper {
     pub paper_id: String,
     #[serde(default)]
     pub title: Option<String>,
+    /// Fields from a newer orx, kept across this version's saves.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Which of these Slack events a user wants delivered. All default on — a
@@ -308,7 +331,8 @@ pub(crate) fn set_compute_default(
     })
 }
 
-/// The persisted researcher profile. Read by the profile settings endpoint.
+/// The persisted researcher profile. Read by the profile settings endpoint and
+/// blank-project starter prompts.
 pub(crate) fn load_profile() -> ResearchProfile {
     let s = load_settings().unwrap_or_default();
     ResearchProfile {
@@ -326,7 +350,19 @@ pub(crate) fn set_profile(profile: ResearchProfile) -> std::io::Result<()> {
         s.research_areas = profile.research_areas;
         s.other_area = profile.other_area.filter(|value| !value.is_empty());
         s.background = profile.background.filter(|value| !value.is_empty());
-        s.linked_papers = profile.papers;
+        let mut stored = std::mem::take(&mut s.linked_papers);
+        s.linked_papers = profile
+            .papers
+            .into_iter()
+            .map(|mut paper| {
+                paper.unknown = stored
+                    .iter_mut()
+                    .find(|old| old.paper_id == paper.paper_id)
+                    .map(|old| std::mem::take(&mut old.unknown))
+                    .unwrap_or_default();
+                paper
+            })
+            .collect();
     })
 }
 
@@ -400,6 +436,17 @@ pub(crate) fn set_auto_continue_on_limit_enabled(enabled: bool) -> std::io::Resu
     mutate_settings(|settings| settings.auto_continue_on_limit = Some(enabled))
 }
 
+pub(crate) fn update_channel() -> crate::updates::ReleaseChannel {
+    load_settings()
+        .and_then(|settings| settings.update_channel)
+        .and_then(|channel| serde_json::from_value(channel).ok())
+        .unwrap_or_else(crate::updates::current_release_channel)
+}
+
+pub(crate) fn set_update_channel(channel: crate::updates::ReleaseChannel) -> std::io::Result<()> {
+    mutate_settings(|settings| settings.update_channel = Some(serde_json::json!(channel)))
+}
+
 pub(crate) fn github_default_prompt_seen() -> bool {
     load_settings()
         .and_then(|settings| settings.github_default_prompt_seen)
@@ -408,6 +455,39 @@ pub(crate) fn github_default_prompt_seen() -> bool {
 
 pub(crate) fn set_github_default_prompt_seen(seen: bool) -> std::io::Result<()> {
     mutate_settings(|settings| settings.github_default_prompt_seen = Some(seen))
+}
+
+pub(crate) fn claude_root_full_access() -> bool {
+    load_settings()
+        .and_then(|settings| settings.claude_root_full_access)
+        .unwrap_or(false)
+}
+
+pub(crate) fn set_claude_root_full_access(allowed: bool) -> std::io::Result<()> {
+    mutate_settings(|settings| settings.claude_root_full_access = Some(allowed))
+}
+
+/// How this computer is signed in, as a label that names no account, or
+/// `None` when the credential files cannot be checked.
+fn sign_in() -> Option<&'static str> {
+    if crate::alphaxiv::signed_in_checked().ok()? {
+        Some("alphaxiv")
+    } else if crate::config::credentials_present().ok()? {
+        Some("openresearch")
+    } else {
+        Some("none")
+    }
+}
+
+pub(crate) fn dashboard_locale() -> Option<String> {
+    load_settings().and_then(|settings| settings.dashboard_locale)
+}
+
+pub(crate) fn set_dashboard_locale(locale: &str) -> std::io::Result<()> {
+    if dashboard_locale().as_deref() == Some(locale) {
+        return Ok(());
+    }
+    mutate_settings(|settings| settings.dashboard_locale = Some(locale.to_string()))
 }
 
 fn settings_path() -> PathBuf {
@@ -433,7 +513,12 @@ pub(crate) fn set_ssh_host(
     options: crate::config::SshHostSettings,
 ) -> std::io::Result<()> {
     mutate_settings(|settings| {
-        settings.ssh.hosts.insert(host, options);
+        let stored = settings.ssh.hosts.remove(&host);
+        let unknown = stored.map(|old| old.unknown).unwrap_or_default();
+        settings
+            .ssh
+            .hosts
+            .insert(host, crate::config::SshHostSettings { unknown, ..options });
     })
 }
 
@@ -443,6 +528,71 @@ pub(crate) fn set_ssh_default(host: Option<String>) -> std::io::Result<()> {
 
 fn outbox_dir() -> PathBuf {
     crate::config::config_dir().join("telemetry-outbox")
+}
+
+/// Where a command run in a chat leaves its events for `orx up` to send: orx lets an
+/// agent's sandbox write the data directory, not the config directory.
+fn chat_outbox_dir() -> PathBuf {
+    crate::store::data_dir().join("telemetry-outbox")
+}
+
+fn queued_payload_paths() -> Vec<PathBuf> {
+    [outbox_dir(), chat_outbox_dir()]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("json"))
+        .collect()
+}
+
+/// A chat command's event is about a kilobyte; anything far larger was not queued by orx.
+const CHAT_OUTBOX_MAX_BYTES: u64 = 1 << 20;
+
+/// The queued payload at `path`, or `None` for a file that is not one.
+fn read_queued_payload(path: &std::path::Path) -> std::io::Result<Option<serde_json::Value>> {
+    if path.parent() != Some(chat_outbox_dir().as_path()) {
+        return Ok(serde_json::from_slice(&std::fs::read(path)?).ok());
+    }
+    read_chat_queued_payload(path)
+}
+
+/// An agent can write the chat outbox and whatever is read is posted as is, so a link is
+/// never followed, a pipe never waited on, and only the one event `send_or_stage` names
+/// the file for is accepted.
+fn read_chat_queued_payload(path: &std::path::Path) -> std::io::Result<Option<serde_json::Value>> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, not its target.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(CHAT_OUTBOX_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CHAT_OUTBOX_MAX_BYTES {
+        return Ok(None);
+    }
+
+    let payload = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let named = path.file_stem().and_then(|stem| stem.to_str());
+    Ok(payload.filter(|payload| {
+        payload["events"]
+            .as_array()
+            .is_some_and(|events| events.len() == 1)
+            && payload["events"][0]["eventId"].as_str() == named
+    }))
 }
 
 /// How reading `settings.json` turned out. The corrupt case is kept distinct
@@ -553,7 +703,7 @@ fn lock_settings_file() -> Option<fd_lock::RwLock<std::fs::File>> {
 /// mutation is REFUSED (writes nothing) so a persisted opt-out hiding in an
 /// unparseable file is never silently dropped — the caller's change is lost,
 /// but the user's privacy choice is preserved.
-fn mutate_settings<F: FnOnce(&mut Settings)>(f: F) -> std::io::Result<()> {
+pub(crate) fn mutate_settings<F: FnOnce(&mut Settings)>(f: F) -> std::io::Result<()> {
     let _guard = SETTINGS_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
@@ -582,21 +732,118 @@ fn mutate_settings<F: FnOnce(&mut Settings)>(f: F) -> std::io::Result<()> {
 /// (so a run that couldn't write never invents a throwaway id that would inflate
 /// install counts on every invocation).
 pub(crate) fn install_id() -> Option<String> {
+    install_id_or_create(installer_click_id)
+}
+
+/// `click_id` runs only for an install without an id, and before the settings lock.
+fn install_id_or_create(click_id: impl FnOnce() -> Option<String>) -> Option<String> {
     // Fast path: already generated.
     if let Some(id) = load_settings().and_then(|s| s.install_id) {
         return Some(id);
     }
+    let click_id = click_id();
     // Generate + persist under the lock, re-checking inside in case a
     // concurrent caller won the race and already wrote one.
     let mut result = None;
     mutate_settings(|s| {
         if s.install_id.is_none() {
             s.install_id = Some(uuid::Uuid::new_v4().to_string());
+            s.download_click_id = click_id;
         }
         result = s.install_id.clone();
     })
     .ok()?;
     result
+}
+
+/// A click id as openresearch.sh issues and accepts it: a UUIDv7.
+fn valid_click_id(text: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::try_parse(text.trim())
+        .ok()
+        .filter(|id| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122)
+}
+
+/// The latest click id among the `openresearch.sh/download?c=<id>` URLs quoted in `text`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn latest_click_id(text: &str) -> Option<uuid::Uuid> {
+    text.split('"')
+        .filter_map(|quoted| url::Url::parse(quoted).ok())
+        .filter(|url| {
+            url.scheme() == "https"
+                && matches!(
+                    url.host_str(),
+                    Some("openresearch.sh" | "www.openresearch.sh")
+                )
+                && url.path() == "/download"
+        })
+        .filter_map(|url| {
+            url.query_pairs()
+                .filter(|(key, _)| key == "c")
+                .find_map(|(_, value)| valid_click_id(&value))
+        })
+        .max()
+}
+
+/// The pages Spotlight recorded downloads as coming from, read from its index so
+/// the Downloads folder is never opened.
+#[cfg(target_os = "macos")]
+fn spotlight_download_pages() -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = crate::process::command("/usr/bin/mdfind")
+        .args([
+            "-attr",
+            "kMDItemWhereFroms",
+            r#"kMDItemWhereFroms == "*openresearch.sh/download?*"c"#,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    // The first launch waits on this, so a stalled Spotlight costs it at most this long.
+    let bytes = receiver.recv_timeout(Duration::from_secs(2)).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    Some(String::from_utf8_lossy(&bytes?).into_owned())
+}
+
+/// The click id of the download page this desktop app's installer came from.
+#[cfg(target_os = "macos")]
+fn installer_click_id() -> Option<String> {
+    let crate::updates::InstallChannel::AppBundle(_) = crate::updates::current_channel().ok()?
+    else {
+        return None;
+    };
+    latest_click_id(&spotlight_download_pages()?).map(|id| id.to_string())
+}
+
+/// windows/OpenResearch.iss saves the click id beside the desktop app.
+#[cfg(windows)]
+fn installer_click_id() -> Option<String> {
+    let crate::updates::InstallChannel::Portable(dir) = crate::updates::current_channel().ok()?
+    else {
+        return None;
+    };
+    if !dir.join("OpenResearch.exe").is_file() {
+        return None;
+    }
+    let saved = std::fs::read_to_string(dir.join("download-click")).ok()?;
+    valid_click_id(&saved).map(|id| id.to_string())
+}
+
+// Linux browsers don't reliably record the page a download started from.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn installer_click_id() -> Option<String> {
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +943,7 @@ pub(crate) fn set_persisted_disabled(disabled: bool) -> std::io::Result<()> {
     if result.is_ok() && disabled {
         cancel_pending();
         remove_queued_product_events();
+        let _ = crate::store::Store::open().and_then(|store| store.purge_pending_telemetry());
     }
     result
 }
@@ -724,7 +972,7 @@ fn flag() -> bool {
 
 fn http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
+    CLIENT.get_or_init(|| crate::net::remote_client().build().expect("http client"))
 }
 
 fn is_ci() -> bool {
@@ -735,9 +983,12 @@ fn build_payload_with_id(
     event: &str,
     install_id: &str,
     event_id: uuid::Uuid,
-    properties: serde_json::Value,
+    mut properties: serde_json::Value,
 ) -> serde_json::Value {
-    json!({
+    if let Some(id) = properties["harness"].as_str().and_then(harness::wire_id) {
+        properties["harness"] = json!(id);
+    }
+    let mut payload = json!({
         "schemaVersion": 1,
         "installId": install_id,
         "context": {
@@ -755,7 +1006,23 @@ fn build_payload_with_id(
             "occurredAt": iso8601_utc(crate::store::now_ms()),
             "properties": properties,
         }],
-    })
+    });
+    if let Some(sign_in) = sign_in() {
+        payload["context"]["signIn"] = json!(sign_in);
+    }
+    let settings = load_settings();
+    let settings = settings.as_ref();
+    if let Some(locale) = settings.and_then(|s| s.dashboard_locale.as_deref()) {
+        payload["context"]["locale"] = json!(locale);
+    }
+    // The API rejects the whole batch for a malformed id.
+    if let Some(id) = settings
+        .and_then(|s| s.download_click_id.as_deref())
+        .and_then(valid_click_id)
+    {
+        payload["context"]["downloadClickId"] = json!(id.to_string());
+    }
+    payload
 }
 
 #[cfg(test)]
@@ -771,7 +1038,7 @@ fn build_payload(
 /// (`YYYY-MM-DDTHH:MM:SS.mmmZ`). Pure civil-date math on the UTC timeline — no
 /// timezone or DST involved — so no date crate is needed (the codebase has
 /// none). Uses the standard days-from-civil algorithm.
-fn iso8601_utc(ms: i64) -> String {
+pub(crate) fn iso8601_utc(ms: i64) -> String {
     let ms = ms.max(0);
     let secs = ms / 1000;
     let millis = ms % 1000;
@@ -821,16 +1088,21 @@ async fn post_payload(payload: &serde_json::Value) -> DeliveryOutcome {
     }
 }
 
-fn persist_payload(event_id: uuid::Uuid, payload: &serde_json::Value) -> Option<PathBuf> {
-    let dir = outbox_dir();
+fn persist_payload(
+    dir: PathBuf,
+    event_id: uuid::Uuid,
+    payload: &serde_json::Value,
+) -> Option<PathBuf> {
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{event_id}.json"));
-    let tmp = dir.join(format!(".{event_id}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(payload).ok()?).ok()?;
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(tmp);
-        return None;
-    }
+    crate::local::git::atomic_write_with_mode(
+        &path,
+        &serde_json::to_vec(payload).ok()?,
+        Some(0o600),
+    )
+    .ok()?;
+    #[cfg(unix)]
+    std::fs::File::open(&dir).ok()?.sync_all().ok()?;
     Some(path)
 }
 
@@ -869,47 +1141,97 @@ fn is_consent_payload(payload: &serde_json::Value) -> bool {
 }
 
 fn remove_queued_product_events() {
-    let Ok(entries) = std::fs::read_dir(outbox_dir()) else {
-        return;
-    };
-    for path in entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("json"))
-    {
-        let Ok(bytes) = std::fs::read(&path) else {
+    for path in queued_payload_paths() {
+        let Ok(payload) = read_queued_payload(&path) else {
             continue;
         };
-        let keep = serde_json::from_slice(&bytes).is_ok_and(|payload| is_consent_payload(&payload));
+        let keep = payload.is_some_and(|payload| is_consent_payload(&payload));
         if !keep {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
-pub(crate) fn retry_outbox() {
-    if environment_disabled_reason().is_some() {
+pub(crate) fn accounting_reports_enabled() -> bool {
+    is_enabled(flag())
+}
+
+/// A chat's id in usage reports: the same for each of its turns, and not the chat's own id.
+pub(crate) fn chat_ref(chat_id: &str) -> Option<String> {
+    if !is_enabled(flag()) {
+        return None;
+    }
+    Some(hashed_chat_ref(&install_id()?, chat_id))
+}
+
+fn hashed_chat_ref(install_id: &str, chat_id: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(format!("{install_id}:{chat_id}"));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+pub(crate) fn pending_event_payload(
+    event: &str,
+    properties: serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    if !is_enabled(flag()) {
+        return None;
+    }
+    let event_id = uuid::Uuid::new_v4();
+    let payload = build_payload_with_id(event, &install_id()?, event_id, properties);
+    Some((event_id.to_string(), payload))
+}
+
+fn transfer_pending_events() {
+    if !is_enabled(flag()) {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(outbox_dir()) else {
+    let Ok(store) = crate::store::Store::open() else {
         return;
     };
-    let mut paths: Vec<_> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("json"))
-        .collect();
-    paths.sort_by_key(|path| {
+    let Ok(events) = store.pending_telemetry() else {
+        return;
+    };
+    for (id, payload) in events {
+        let Ok(event_id) = uuid::Uuid::parse_str(&id) else {
+            continue;
+        };
+        if persist_payload(outbox_dir(), event_id, &payload).is_some() {
+            let _ = store.acknowledge_pending_telemetry(&id);
+        }
+    }
+}
+
+// Stat each path once: concurrent orx processes delete outbox files mid-sort, and a key
+// that changes between comparisons breaks total order, which makes `sort` panic.
+fn sort_oldest_first(
+    paths: &mut [PathBuf],
+    mtime: impl FnMut(&PathBuf) -> Option<std::time::SystemTime>,
+) {
+    paths.sort_by_cached_key(mtime);
+}
+
+pub(crate) fn retry_outbox() {
+    if environment_disabled_reason().is_some() || crate::local::chat::in_local_session() {
+        return;
+    }
+    transfer_pending_events();
+    let mut paths = queued_payload_paths();
+    sort_oldest_first(&mut paths, |path| {
         std::fs::metadata(path)
             .and_then(|meta| meta.modified())
             .ok()
     });
     // ponytail: no eviction preserves retryable events; move to SQLite if queue scans become costly.
     for path in paths.into_iter().take(20) {
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(payload) = read_queued_payload(&path) else {
             continue;
         };
-        let Ok(payload) = serde_json::from_slice(&bytes) else {
+        let Some(payload) = payload else {
             let _ = std::fs::remove_file(path);
             continue;
         };
@@ -935,7 +1257,22 @@ fn spawn_event(
     let event_id = uuid::Uuid::new_v4();
     let install_id = install_id()?;
     let payload = build_payload_with_id(&event.into(), &install_id, event_id, properties);
-    let path = persist_payload(event_id, &payload);
+    send_or_stage(event_id, payload)
+}
+
+/// An agent's sandbox may proxy a send and report the agent's command as failed
+/// when exit cuts the send off, so a command run in an `orx up` chat leaves its
+/// events for `orx up` to deliver. A file, not the store: a second connection
+/// would wait out the busy timeout whenever a chat holds the write lock.
+fn send_or_stage(
+    event_id: uuid::Uuid,
+    payload: serde_json::Value,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if crate::local::chat::in_local_session() {
+        persist_payload(chat_outbox_dir(), event_id, &payload);
+        return None;
+    }
+    let path = persist_payload(outbox_dir(), event_id, &payload);
     Some(tokio::spawn(deliver_payload(path, payload)))
 }
 
@@ -958,6 +1295,12 @@ fn cancel_pending() {
     }
 }
 
+/// Observe events at the telemetry boundary in an isolated router test, without
+/// enabling network sends or changing the user's telemetry preference.
+#[cfg(test)]
+pub(crate) static TEST_CAPTURE: OnceLock<std::sync::mpsc::Sender<(String, serde_json::Value)>> =
+    OnceLock::new();
+
 /// Queue an event on disk, spawn the send, and register its handle for the
 /// single exit-time flush. Crucially does NOT await the flush window here —
 /// awaiting inline would delay the caller's next `println!` (the "✓ …" success
@@ -965,6 +1308,14 @@ fn cancel_pending() {
 /// telemetry is disabled. Deliberately not `async` beyond the spawn: nothing to
 /// await.
 pub(crate) fn capture(event: impl Into<String>, extra: serde_json::Value) {
+    #[cfg(test)]
+    let event = {
+        let event = event.into();
+        if let Some(events) = TEST_CAPTURE.get() {
+            let _ = events.send((event.clone(), extra.clone()));
+        }
+        event
+    };
     if let Some(handle) = spawn_event(event, extra) {
         register_pending(handle);
     }
@@ -990,6 +1341,24 @@ fn consent_distinct_id(agreed: bool) -> String {
     CONSENT_SENTINEL_ID.to_string()
 }
 
+fn consent_payload(agreed: bool, distinct_id: &str, event_id: uuid::Uuid) -> serde_json::Value {
+    let mut payload = build_payload_with_id(
+        "telemetry_consent",
+        distinct_id,
+        event_id,
+        json!({ "agreed": agreed }),
+    );
+    // An opt-out carries no dimension beyond the choice itself.
+    if !agreed {
+        if let Some(context) = payload["context"].as_object_mut() {
+            context.remove("locale");
+            context.remove("downloadClickId");
+            context.remove("signIn");
+        }
+    }
+    payload
+}
+
 /// Record a telemetry toggle choice — `cli_telemetry_consent` with
 /// `{ agreed: bool }`. Within an eligible official build, this is the ONE event
 /// that ignores the user's telemetry preference: it must land even when the
@@ -1010,15 +1379,9 @@ pub(crate) async fn record_consent(agreed: bool) {
     if environment_disabled_reason().is_some() {
         return;
     }
-    let distinct_id = consent_distinct_id(agreed);
     let event_id = uuid::Uuid::new_v4();
-    let payload = build_payload_with_id(
-        "telemetry_consent",
-        &distinct_id,
-        event_id,
-        json!({ "agreed": agreed }),
-    );
-    let path = persist_payload(event_id, &payload);
+    let payload = consent_payload(agreed, &consent_distinct_id(agreed), event_id);
+    let path = persist_payload(outbox_dir(), event_id, &payload);
     let send = deliver_queued_payload(path, payload);
     // Cap the wait so the settings POST / command return promptly even if the
     // network is slow; the send itself also has its own 3s request timeout.
@@ -1048,6 +1411,38 @@ pub(crate) enum ProjectCreationMode {
     Folder,
     Paper,
     Github,
+}
+
+/// How `orx up` presents the dashboard. The desktop app reports `app_started` instead.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UpLaunchMode {
+    Browser,
+    NoBrowser,
+    /// Plain `orx up` inside an SSH session, which prints forwarding steps instead.
+    Ssh,
+    Remote,
+    RemoteHost,
+}
+
+impl UpLaunchMode {
+    pub(crate) fn of(args: &crate::UpArgs) -> Self {
+        if args.remote_host {
+            Self::RemoteHost
+        } else if args.remote.is_some() {
+            Self::Remote
+        } else if args.no_browser {
+            Self::NoBrowser
+        } else if crate::remote::detect_ssh_session().is_some() {
+            Self::Ssh
+        } else {
+            Self::Browser
+        }
+    }
+}
+
+pub(crate) fn capture_browser_open_failed(mode: UpLaunchMode) {
+    capture("browser_open_failed", json!({ "mode": mode }));
 }
 
 pub(crate) fn capture_project_created(local: bool, mode: Option<ProjectCreationMode>) {
@@ -1114,16 +1509,20 @@ impl TelemetrySession {
     /// The `--no-telemetry` flag is read from the process-global (set in `main`
     /// before this is called), matching every other event path. The handle is
     /// registered in the pending set and flushed by `finish`.
-    pub(crate) fn start(command: Option<&str>) -> TelemetrySession {
+    pub(crate) fn start(command: Option<&str>, mode: Option<UpLaunchMode>) -> TelemetrySession {
         retry_outbox();
         if let Some(command) = command {
             // Bare base name; `build_payload` prefixes it → wire event `cli_command`.
-            capture("command", json!({ "command": command }));
+            let mut properties = json!({ "command": command });
+            if let Some(mode) = mode {
+                properties["mode"] = json!(mode);
+            }
+            capture("command", properties);
         }
         TelemetrySession
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(desktop_app)]
     pub(crate) fn start_app() -> TelemetrySession {
         retry_outbox();
         capture("app_started", json!({}));
@@ -1137,6 +1536,7 @@ impl TelemetrySession {
     /// site in `main` already threads it, so keeping the param avoids
     /// re-touching main).
     pub(crate) async fn finish(self, _success: bool) {
+        retry_outbox();
         flush_pending().await;
     }
 }
@@ -1153,7 +1553,7 @@ impl TelemetrySession {
 ///   `target="openresearch"` provisions an ephemeral OpenResearch box. Every
 ///   current dispatch uses the local store path, so callers pass `true` today.
 /// - `target`: for a run, a COARSE compute label — the backend/provider name
-///   (`"hf"`, `"modal"`, `"k8s"`, `"ssh"`, `"slurm"`, `"sge"`, `"ray"`, `"openresearch"`,
+///   (`"hf"`, `"modal"`, `"k8s"`, `"ssh"`, `"slurm"`, `"sge"`, `"ray"`, `"vercel"`, `"openresearch"`,
 ///   `"local"`) for local-mode runs. `None` for `create` (no compute).
 ///   Always a fixed enum label, never an id, name, or path.
 ///
@@ -1180,6 +1580,92 @@ pub(crate) const FIRST_ACTIONS: [&str; 7] = [
     "create_experiment",
     "open_settings",
 ];
+
+pub(crate) const MODEL_CALLOUT_KINDS: [&str; 2] = ["release", "free"];
+pub(crate) const MODEL_CALLOUT_ACTIONS: [&str; 3] = ["shown", "opened", "dismissed"];
+pub(crate) const MODEL_PICKER_SECTIONS: [&str; 5] = ["free", "favorites", "lab", "older", "search"];
+pub(crate) const WORKSPACE_PANES: [&str; 10] = [
+    "search",
+    "files",
+    "artifacts",
+    "experiments",
+    "terminal",
+    "compute",
+    "side_chat",
+    "changes",
+    "subagent",
+    "active_experiment",
+];
+
+/// `text` as the API's bounded label, which a longer one would fail with the whole batch it rides in.
+fn bounded_label(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (1..=64).contains(&text.chars().count()).then_some(text)
+}
+
+/// `model` as the API accepts a model label: an identifier, never a path or URL, which would fail the whole
+/// batch it rides in. Stricter than the API, as plain ASCII, so a label it passes always passes there.
+fn model_label(model: &str) -> Option<&str> {
+    let model = model.trim();
+    let identifier = (1..=256).contains(&model.len())
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        && !model.contains('\\');
+    if !identifier {
+        return None;
+    }
+    let path = (0..model.len())
+        .filter(|&index| index == 0 || b" (:=@/".contains(&model.as_bytes()[index - 1]))
+        .any(|index| {
+            let rest = model[index..].to_ascii_lowercase();
+            ["arn:", "file:", "/", "~", "./", "../"]
+                .iter()
+                .any(|prefix| rest.starts_with(prefix))
+        });
+    (!path).then_some(model)
+}
+
+/// The model button's popup pointing at a newly released model or the feed's free one.
+pub(crate) fn capture_model_callout(kind: &str, action: &str, model: &str, harness: &str) {
+    let (Some(model), Some(harness)) = (model_label(model), bounded_label(harness)) else {
+        return;
+    };
+    if !MODEL_CALLOUT_KINDS.contains(&kind) || !MODEL_CALLOUT_ACTIONS.contains(&action) {
+        return;
+    }
+    capture(
+        "model_callout",
+        json!({ "kind": kind, "action": action, "model": model, "harness": harness }),
+    );
+}
+
+/// A model chosen in the picker, with the section its row was in.
+pub(crate) fn capture_model_picked(
+    section: &str,
+    model: &str,
+    harness: &str,
+    new: bool,
+    free: bool,
+) {
+    let (Some(model), Some(harness)) = (model_label(model), bounded_label(harness)) else {
+        return;
+    };
+    if !MODEL_PICKER_SECTIONS.contains(&section) {
+        return;
+    }
+    capture(
+        "model_picked",
+        json!({ "section": section, "model": model, "harness": harness, "new": new, "free": free }),
+    );
+}
+
+pub(crate) fn capture_pane_opened(pane: &str) {
+    if !WORKSPACE_PANES.contains(&pane) {
+        return;
+    }
+    capture("pane_opened", json!({ "pane": pane }));
+}
 
 pub(crate) fn capture_onboarding_step_viewed(step: &str) {
     if !ONBOARDING_STEPS.contains(&step) {
@@ -1264,45 +1750,11 @@ pub(crate) static XDG_CONFIG_HOME_TEST_LOCK: std::sync::Mutex<()> = std::sync::M
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::MutexGuard;
 
-    use super::XDG_CONFIG_HOME_TEST_LOCK as ENV_LOCK;
-
-    struct EnvGuard {
-        _lock: MutexGuard<'static, ()>,
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvGuard {
-        fn new(vars: &[&'static str]) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let saved = vars
-                .iter()
-                .map(|k| (*k, std::env::var(k).ok()))
-                .collect::<Vec<_>>();
-            for k in vars {
-                std::env::remove_var(k);
-            }
-            EnvGuard { _lock: lock, saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (k, v) in &self.saved {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
-    }
-
-    const OPT_VARS: &[&str] = &["XDG_CONFIG_HOME", "ORX_TELEMETRY_ENV", "ORX_TELEMETRY_HOST"];
+    const TELEMETRY_ENV: &[&str] = &["ORX_TELEMETRY_ENV", "ORX_TELEMETRY_HOST"];
 
     #[test]
     fn environment_policy_is_fail_closed_and_downgrade_only() {
-        let _g = EnvGuard::new(OPT_VARS);
         assert!(matches!(
             environment_disabled_reason_for("development", None),
             Some(DisabledReason::DevelopmentBuild)
@@ -1327,9 +1779,9 @@ mod tests {
 
     #[test]
     fn persisted_opt_out() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-persist-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
 
         assert!(preference_enabled());
 
@@ -1349,15 +1801,13 @@ mod tests {
             load_settings().and_then(|s| s.install_id).is_some(),
             "clearing opt-out must not clobber the install id"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn opt_out_preserves_consent_and_never_consumes_temporary_files() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-prune-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         std::fs::create_dir_all(outbox_dir()).unwrap();
 
         let product = outbox_dir().join("product.json");
@@ -1394,81 +1844,191 @@ mod tests {
         assert!(active.exists());
         #[cfg(unix)]
         assert!(std::fs::symlink_metadata(unreadable).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn disjoint_mutations_merge_and_dont_clobber() {
-        // Each mutation re-reads under the lock and patches only its own field,
-        // so field-disjoint writes accumulate rather than overwrite. This is the
-        // in-process analog of the cross-process flock guarantee that a
-        // concurrent install-id write can't drop a persisted opt-out.
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-merge-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+    fn every_setter_keeps_the_other_fields_even_ones_from_a_newer_orx() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        let read = || -> serde_json::Map<String, serde_json::Value> {
+            serde_json::from_str(&std::fs::read_to_string(settings_path()).unwrap()).unwrap()
+        };
+        const ACP_ID: &str = "acp:5b0c3e4e-8f43-4a8e-9a43-1d2f0c6b7a10";
+        type Setter = (&'static [&'static str], fn());
+        let setters: &[Setter] = &[
+            (&["telemetryDisabled"], || {
+                set_persisted_disabled(true).unwrap()
+            }),
+            (&["installId"], || drop(install_id().unwrap())),
+            (&["dataDir"], || {
+                set_persisted_data_dir(Some("/tmp/orx-moved".into())).unwrap()
+            }),
+            (&["defaultBackend", "defaultFlavor"], || {
+                set_compute_default(Some("modal".into()), Some("a10g".into())).unwrap()
+            }),
+            (
+                &["researchAreas", "otherArea", "background", "linkedPapers"],
+                || {
+                    set_profile(ResearchProfile {
+                        research_areas: vec!["Other".into()],
+                        other_area: Some("AI for theorem proving".into()),
+                        background: Some("I study RL".into()),
+                        papers: vec![ProfilePaper {
+                            paper_id: "1706.03762".into(),
+                            title: None,
+                            unknown: Default::default(),
+                        }],
+                    })
+                    .unwrap()
+                },
+            ),
+            (&["disabledLitSources"], || {
+                set_disabled_lit_sources(vec!["biorxiv".into()]).unwrap()
+            }),
+            (&["githubForNewProjects"], || {
+                set_github_for_new_projects(true).unwrap()
+            }),
+            (&["githubDefaultPromptSeen"], || {
+                set_github_default_prompt_seen(true).unwrap()
+            }),
+            (&["claudeRootFullAccess"], || {
+                set_claude_root_full_access(true).unwrap()
+            }),
+            (&["autoUpdate"], || set_auto_update_enabled(false).unwrap()),
+            (&["updateChannel"], || {
+                set_update_channel(crate::updates::ReleaseChannel::Canary).unwrap()
+            }),
+            (&["dashboardLocale"], || {
+                set_dashboard_locale("zh-CN").unwrap()
+            }),
+            (&["firstActionReported"], || {
+                assert!(claim_first_action_surface("project"))
+            }),
+            (&["ssh"], || {
+                set_ssh_host("lab".into(), crate::config::SshHostSettings::default()).unwrap()
+            }),
+            (&["ssh"], || set_ssh_default(Some("lab".into())).unwrap()),
+            (&["acpHarnesses"], || {
+                crate::local::acp::save(
+                    crate::local::acp::Definition {
+                        id: ACP_ID.into(),
+                        name: "Edited".into(),
+                        executable: "agent".into(),
+                        arguments: vec![],
+                        unknown: Default::default(),
+                    },
+                    false,
+                )
+                .unwrap()
+            }),
+            (&["dataDir"], || set_persisted_data_dir(None).unwrap()),
+            (&["defaultBackend", "defaultFlavor"], || {
+                set_compute_default(None, None).unwrap()
+            }),
+            (&["telemetryDisabled"], || {
+                set_persisted_disabled(false).unwrap()
+            }),
+        ];
 
-        set_persisted_disabled(true).unwrap(); // sets telemetry_disabled
-        let _ = install_id(); // sets install_id via a separate mutation
-
-        let s = load_settings().expect("settings present");
-        assert_eq!(s.telemetry_disabled, Some(true), "opt-out survived");
-        assert!(
-            s.install_id.is_some(),
-            "install id survived a separate opt-out mutation"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let newer = json!({"kept": [1]});
+        let seed = json!({
+            "fieldFromANewerOrx": newer,
+            "updateChannel": "nightly",
+            "ssh": {
+                "defaultHost": null,
+                "hosts": {"lab": {"container": "research", "fieldFromANewerOrx": newer}},
+                "fieldFromANewerOrx": newer,
+            },
+            "acpHarnesses": [{
+                "id": ACP_ID,
+                "name": "Custom",
+                "executable": "agent",
+                "arguments": [],
+                "fieldFromANewerOrx": newer,
+            }],
+            "linkedPapers": [{"paperId": "1706.03762", "title": null, "fieldFromANewerOrx": newer}],
+            "harnessSnapshot": {
+                "event_id": "0b7c1d2e-3f40-4a5b-8c6d-7e8f9a0b1c2d",
+                "payload": {},
+                "queued": true,
+                "fieldFromANewerOrx": newer,
+            },
+        });
+        std::fs::create_dir_all(settings_path().parent().unwrap()).unwrap();
+        std::fs::write(settings_path(), seed.to_string()).unwrap();
+        assert_eq!(update_channel(), crate::updates::current_release_channel());
+        for (owned, set) in setters {
+            let before = read();
+            set();
+            let after = read();
+            assert!(
+                owned.iter().any(|key| after.get(*key) != before.get(*key)),
+                "{owned:?} did not change"
+            );
+            for (key, value) in before
+                .iter()
+                .filter(|(key, _)| !owned.contains(&key.as_str()))
+            {
+                assert_eq!(
+                    after.get(key),
+                    Some(value),
+                    "setting {owned:?} changed {key}"
+                );
+            }
+        }
+        let after = serde_json::Value::Object(read());
+        for pointer in [
+            "/ssh/fieldFromANewerOrx",
+            "/ssh/hosts/lab/fieldFromANewerOrx",
+            "/acpHarnesses/0/fieldFromANewerOrx",
+            "/linkedPapers/0/fieldFromANewerOrx",
+            "/harnessSnapshot/fieldFromANewerOrx",
+        ] {
+            assert_eq!(after.pointer(pointer), Some(&newer), "{pointer}");
+        }
     }
 
     #[test]
-    fn data_dir_and_telemetry_fields_dont_clobber_each_other() {
-        // Regression: the Storage feature persists `data_dir` in the *same*
-        // settings.json telemetry owns. Both must go through mutate_settings so a
-        // data-dir write preserves install_id/telemetry_disabled and vice-versa —
-        // otherwise a completed data-dir move reverts on the next CLI run.
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-datadir-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-
-        set_persisted_disabled(true).unwrap(); // telemetry_disabled
-        let id = install_id().expect("install id"); // install_id
-        set_persisted_data_dir(Some("/tmp/orx-moved".into())).unwrap(); // data_dir
-
-        let s = load_settings().expect("settings present");
-        assert_eq!(s.data_dir.as_deref(), Some("/tmp/orx-moved"));
+    fn acp_definitions_are_independent() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        let first = crate::local::acp::Definition {
+            id: format!("acp:{}", uuid::Uuid::new_v4()),
+            name: "First".into(),
+            executable: "agent-one".into(),
+            arguments: vec!["a b".into(), "'quoted'".into()],
+            unknown: Default::default(),
+        };
+        let second = crate::local::acp::Definition {
+            id: format!("acp:{}", uuid::Uuid::new_v4()),
+            name: "Second".into(),
+            executable: "agent-two".into(),
+            arguments: vec![],
+            unknown: Default::default(),
+        };
+        crate::local::acp::save(first.clone(), true).unwrap();
+        crate::local::acp::save(second.clone(), true).unwrap();
         assert_eq!(
-            s.telemetry_disabled,
-            Some(true),
-            "opt-out survived data-dir write"
+            crate::local::acp::definitions(),
+            [first.clone(), second.clone()]
         );
-        assert_eq!(
-            s.install_id.as_deref(),
-            Some(id.as_str()),
-            "install id survived"
-        );
-        assert_eq!(persisted_data_dir().as_deref(), Some("/tmp/orx-moved"));
-
-        // Clearing the data dir leaves the telemetry fields intact.
-        set_persisted_data_dir(None).unwrap();
-        let s = load_settings().expect("settings present");
-        assert!(s.data_dir.is_none(), "data_dir cleared");
-        assert_eq!(s.telemetry_disabled, Some(true), "opt-out still intact");
-        assert!(persisted_data_dir().is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::local::acp::save(first.clone(), true).is_err());
+        let mut edited = first.clone();
+        edited.executable = "new-agent".into();
+        crate::local::acp::save(edited.clone(), false).unwrap();
+        assert_eq!(crate::local::acp::definitions(), [edited, second.clone()]);
+        crate::local::acp::remove(&first.id).unwrap();
+        assert_eq!(crate::local::acp::definitions(), [second]);
+        assert!(crate::local::acp::save(first, false).is_err());
     }
 
     #[test]
-    fn profile_fields_dont_clobber_siblings() {
-        // Same single-writer contract: the onboarding profile persists in the
-        // telemetry-owned settings.json, so a profile write must preserve
-        // install_id/telemetry_disabled and vice-versa.
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-profile-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-
-        set_persisted_disabled(true).unwrap();
-        let id = install_id().expect("install id");
+    fn blank_profile_text_clears_and_papers_can_be_emptied() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         set_profile(ResearchProfile {
             research_areas: vec!["AI/ML".into(), "Other".into()],
             other_area: Some("AI for theorem proving".into()),
@@ -1476,10 +2036,10 @@ mod tests {
             papers: vec![ProfilePaper {
                 paper_id: "1706.03762".into(),
                 title: Some("Attention Is All You Need".into()),
+                unknown: Default::default(),
             }],
         })
         .unwrap();
-
         let profile = load_profile();
         assert_eq!(profile.research_areas, vec!["AI/ML", "Other"]);
         assert_eq!(
@@ -1487,21 +2047,8 @@ mod tests {
             Some("AI for theorem proving")
         );
         assert_eq!(profile.background.as_deref(), Some("I study RL"));
-        assert_eq!(profile.papers.len(), 1);
         assert_eq!(profile.papers[0].paper_id, "1706.03762");
-        let s = load_settings().expect("settings present");
-        assert_eq!(
-            s.telemetry_disabled,
-            Some(true),
-            "opt-out survived profile write"
-        );
-        assert_eq!(
-            s.install_id.as_deref(),
-            Some(id.as_str()),
-            "install id survived"
-        );
 
-        // Whitespace-only optional fields clear to None; papers can be emptied.
         set_profile(ResearchProfile {
             research_areas: vec!["Physics".into()],
             other_area: Some("   ".into()),
@@ -1511,80 +2058,29 @@ mod tests {
         .unwrap();
         let profile = load_profile();
         assert_eq!(profile.research_areas, vec!["Physics"]);
-        assert!(
-            profile.other_area.is_none(),
-            "whitespace other area cleared"
-        );
-        assert!(
-            profile.background.is_none(),
-            "whitespace background cleared"
-        );
-        assert!(profile.papers.is_empty(), "papers cleared");
-        let s = load_settings().expect("settings present");
-        assert_eq!(s.telemetry_disabled, Some(true), "opt-out still intact");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(profile.other_area.is_none());
+        assert!(profile.background.is_none());
+        assert!(profile.papers.is_empty());
     }
 
     #[test]
-    fn disabled_lit_sources_roundtrip_preserves_siblings() {
-        // Same single-writer contract: the disabled-source set persists in the
-        // telemetry-owned settings.json, so its write must preserve siblings.
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-lit-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-
-        assert!(disabled_lit_sources().is_empty(), "default: all enabled");
-
-        set_persisted_disabled(true).unwrap();
-        set_profile(ResearchProfile {
-            research_areas: vec!["AI/ML".into()],
-            background: Some("I study RL".into()),
-            ..ResearchProfile::default()
-        })
-        .unwrap();
-        set_disabled_lit_sources(vec!["biorxiv".into(), "openalex".into()]).unwrap();
-
-        assert_eq!(disabled_lit_sources(), vec!["biorxiv", "openalex"]);
-        let s = load_settings().expect("settings present");
-        assert_eq!(s.telemetry_disabled, Some(true), "opt-out survived");
-        assert_eq!(
-            s.background.as_deref(),
-            Some("I study RL"),
-            "profile survived"
-        );
-
-        // Re-enabling all clears the set.
-        set_disabled_lit_sources(vec![]).unwrap();
-        assert!(disabled_lit_sources().is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ssh_settings_preserve_siblings_and_reject_corrupt_config() {
+    fn ssh_settings_round_trip_and_reject_corrupt_config() {
         use crate::config::SshHostSettings;
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-ssh-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         assert!(ssh_settings().unwrap().hosts.is_empty());
-        set_persisted_disabled(true).unwrap();
         let options = SshHostSettings {
             container: Some("research".into()),
+            remote_root: Some("/scratch/lab/orx".into()),
+            keep_remote_runs: true,
+            ..Default::default()
         };
         set_ssh_host("lab".into(), options.clone()).unwrap();
         set_ssh_default(Some("lab".into())).unwrap();
-        set_compute_default(Some("ssh".into()), None).unwrap();
         let settings = ssh_settings().unwrap();
         assert_eq!(settings.default_host.as_deref(), Some("lab"));
         assert_eq!(settings.hosts["lab"], options);
-        assert_eq!(load_settings().unwrap().telemetry_disabled, Some(true));
-        set_ssh_host("lab".into(), SshHostSettings::default()).unwrap();
-        set_ssh_default(None).unwrap();
-        assert_eq!(
-            ssh_settings().unwrap().hosts["lab"],
-            SshHostSettings::default()
-        );
         for raw in [
             r#"{"ssh":null}"#,
             r#"{"ssh":{"hosts":{"lab":{"container":""}}}}"#,
@@ -1594,65 +2090,70 @@ mod tests {
             std::fs::write(settings_path(), raw).unwrap();
             assert!(ssh_settings().is_err(), "{raw}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(desktop_app)]
+    #[test]
+    fn desktop_zoom_falls_back_outside_its_range() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        assert_eq!(crate::config::desktop_zoom_percent(), 100);
+        crate::config::set_desktop_zoom_percent(130).unwrap();
+        assert_eq!(crate::config::desktop_zoom_percent(), 130);
+        for invalid in [0, 250] {
+            mutate_settings(|settings| settings.desktop_zoom_percent = Some(invalid)).unwrap();
+            assert_eq!(crate::config::desktop_zoom_percent(), 100);
+        }
+        std::fs::write(settings_path(), r#"{"telemetryDisabled":true}"#).unwrap();
+        assert_eq!(crate::config::desktop_zoom_percent(), 100);
     }
 
     #[test]
-    fn compute_default_roundtrip_preserves_siblings() {
-        // Same single-writer contract as data_dir: the Compute settings persist
-        // in the telemetry-owned settings.json, so a default-target write must
-        // preserve install_id/telemetry_disabled/data_dir and vice-versa.
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-compute-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-
-        set_persisted_disabled(true).unwrap();
-        let id = install_id().expect("install id");
+    fn compute_default_never_keeps_a_flavor_without_its_backend() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         set_compute_default(Some("modal".into()), Some("a10g".into())).unwrap();
-
-        let s = load_settings().expect("settings present");
-        assert_eq!(s.default_backend.as_deref(), Some("modal"));
-        assert_eq!(s.default_flavor.as_deref(), Some("a10g"));
-        assert_eq!(s.telemetry_disabled, Some(true), "opt-out survived");
-        assert_eq!(s.install_id.as_deref(), Some(id.as_str()));
         assert_eq!(
             compute_default(),
             Some(("modal".to_string(), Some("a10g".to_string())))
         );
-
-        // Backend without flavor; empty flavor is treated as absent.
         set_compute_default(Some("local".into()), Some(String::new())).unwrap();
         assert_eq!(compute_default(), Some(("local".to_string(), None)));
-
-        // Clearing the backend clears the flavor too and leaves siblings intact.
         set_compute_default(None, Some("dangling".into())).unwrap();
-        let s = load_settings().expect("settings present");
-        assert!(s.default_backend.is_none());
-        assert!(s.default_flavor.is_none(), "flavor cleared with backend");
-        assert_eq!(s.telemetry_disabled, Some(true), "opt-out still intact");
+        assert!(load_settings().unwrap().default_flavor.is_none());
         assert!(compute_default().is_none());
 
-        // Older settings.json without the new keys parses and reads as no default.
         std::fs::write(
             settings_path(),
             r#"{"installId":"abc","telemetryDisabled":false}"#,
         )
         .unwrap();
         assert!(compute_default().is_none());
-        assert_eq!(
-            load_settings().and_then(|s| s.install_id).as_deref(),
-            Some("abc")
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn github_project_default_roundtrip_preserves_siblings() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-github-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+    fn a_chat_ref_is_stable_per_chat_and_hides_the_chat_id() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        let chat = "chat_d4ebbf67-e2b6-4a9a-a51e-67d8a47608cb";
+        let first = hashed_chat_ref("install", chat);
+        assert_eq!(hashed_chat_ref("install", chat), first);
+        assert_ne!(hashed_chat_ref("install", "chat_other"), first);
+        assert_ne!(hashed_chat_ref("other-install", chat), first);
+        assert!(!first.contains("d4ebbf67"));
+        // openresearch.sh accepts only a UUID here.
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
 
+        // Telemetry is off in tests: no ref, and no install id minted for one.
+        assert_eq!(chat_ref(chat), None);
+        assert!(load_settings().and_then(|s| s.install_id).is_none());
+    }
+
+    #[test]
+    fn default_project_location_persists_alongside_other_settings() {
         set_persisted_disabled(true).unwrap();
         set_compute_default(Some("modal".into()), Some("a10g".into())).unwrap();
         assert!(!github_for_new_projects());
@@ -1677,29 +2178,60 @@ mod tests {
         );
         set_default_project_location(None).unwrap();
         assert_eq!(default_project_location(), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn install_id_is_stable() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-id-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
 
-        let first = install_id().expect("id generated");
-        let second = install_id().expect("id persisted");
+        let first = install_id_or_create(|| Some(CLICK.into())).expect("id generated");
+        let second = install_id_or_create(|| panic!("an existing install looked its click up"))
+            .expect("id persisted");
         assert_eq!(first, second, "install id must be stable across calls");
         // A valid uuid.
         assert!(uuid::Uuid::parse_str(&first).is_ok());
+        let click = load_settings().and_then(|s| s.download_click_id);
+        assert_eq!(click.as_deref(), Some(CLICK));
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    const CLICK: &str = "0193a1b2-c3d4-7e5f-8a6b-0123456789ab";
+    const LATER_CLICK: &str = "0193a1b2-c3d5-7e5f-8a6b-0123456789ab";
+
+    #[test]
+    fn latest_click_id_comes_from_the_newest_download_page() {
+        let hit = |page: &str| {
+            format!(
+                "/Users/me/Downloads/OpenResearch.dmg   kMDItemWhereFroms = (\n    \
+                 \"https://release-assets.githubusercontent.com/asset?c={LATER_CLICK}&sig=x\",\n    \
+                 \"{page}\"\n)\n"
+            )
+        };
+        let page =
+            |host: &str, click: &str| hit(&format!("https://{host}/download?start=mac&c={click}"));
+        let latest = |text: String| latest_click_id(&text).map(|id| id.to_string());
+
+        let both = page("openresearch.sh", CLICK) + &page("www.openresearch.sh", LATER_CLICK);
+        assert_eq!(latest(both).as_deref(), Some(LATER_CLICK));
+        assert_eq!(
+            latest(page("openresearch.sh", CLICK)).as_deref(),
+            Some(CLICK)
+        );
+        for ignored in [
+            String::new(),
+            hit("https://openresearch.sh/"),
+            page("openresearch.sh.example.com", CLICK),
+            hit(&format!("https://openresearch.sh/pricing?c={CLICK}")),
+            page("openresearch.sh", "not-a-uuid"),
+            page("openresearch.sh", "ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        ] {
+            assert_eq!(latest(ignored.clone()), None, "{ignored}");
+        }
     }
 
     #[test]
     fn standard_payload_shape_excludes_sensitive_fields() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-shape-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
         let payload = build_payload(
             "experiment_started",
             "test-distinct-id",
@@ -1735,14 +2267,10 @@ mod tests {
                 "payload leaked a `{banned}` field: {text}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn extra_cannot_overwrite_base_context() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-extra-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
         // A caller passing base keys in `extra` must not corrupt identity/context.
         let payload = build_payload(
             "command",
@@ -1763,14 +2291,13 @@ mod tests {
         assert!(context["ci"].is_boolean(), "base ci must win");
         // Non-colliding extra keys still land.
         assert_eq!(payload["events"][0]["properties"]["command"], "login");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn consent_identity_is_phantom_free() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-cid-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
 
         // Decline: the fixed sentinel, never a fresh UUID, and no persisted id.
         assert_eq!(consent_distinct_id(false), CONSENT_SENTINEL_ID);
@@ -1790,15 +2317,13 @@ mod tests {
             "an agree ties consent to the persisted install id"
         );
         assert_eq!(consent_distinct_id(true), agreed_id);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn first_action_claims_each_surface_once() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-first-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
 
         assert!(claim_first_action_surface("project"));
         assert!(!claim_first_action_surface("project"));
@@ -1809,16 +2334,14 @@ mod tests {
                 .unwrap_or_default(),
             vec!["project".to_string(), "demo".to_string()],
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_disabled_first_action_does_not_burn_the_surface() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-burn-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-        std::env::set_var("ORX_NO_TELEMETRY", "1");
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        set_persisted_disabled(true).unwrap();
 
         capture_first_action("project", "typed_prompt");
         assert!(
@@ -1827,15 +2350,13 @@ mod tests {
                 .unwrap_or(true),
             "an opt-out must leave the slot free for a later opt-in"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn dimension_events_reject_values_outside_the_allowlists() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-vocab-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
 
         capture_first_action("website", "typed_prompt");
         capture_first_action("project", "danced");
@@ -1846,19 +2367,15 @@ mod tests {
             "an unknown surface or action must never claim a slot"
         );
         assert!(!STARTER_SLOTS.contains(&0) && !STARTER_SLOTS.contains(&9));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn every_event_name_is_cli_prefixed() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-prefix-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
         // Event names remain stable across the first-party migration.
         for (bare, wire) in [
             ("command", "cli_command"),
             ("app_started", "cli_app_started"),
+            ("dashboard_locale", "cli_dashboard_locale"),
             ("onboarding_completed", "cli_onboarding_completed"),
             (
                 "onboarding_research_profile_submitted",
@@ -1878,6 +2395,9 @@ mod tests {
             ("project_starter_clicked", "cli_project_starter_clicked"),
             ("first_action", "cli_first_action"),
             ("demo_welcome_choice", "cli_demo_welcome_choice"),
+            ("model_callout", "cli_model_callout"),
+            ("model_picked", "cli_model_picked"),
+            ("pane_opened", "cli_pane_opened"),
         ] {
             let p = build_payload(bare, "did", json!({}));
             assert_eq!(
@@ -1885,14 +2405,36 @@ mod tests {
                 "`{bare}` must serialize as `{wire}`"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_model_label_is_an_identifier_the_api_accepts() {
+        for model in [
+            "claude-fable-5-2",
+            "opencode/deepseek-v4.1-flash-free",
+            "openrouter/anthropic/claude-opus-5.5",
+            "opus[1m]",
+        ] {
+            assert_eq!(model_label(model), Some(model));
+        }
+        let long = "m".repeat(257);
+        for path in [
+            "",
+            "/models/llama.gguf",
+            "~/llama",
+            "file:llama",
+            "local//llama",
+            "./llama",
+            "C:\\llama",
+            "llamá",
+            long.as_str(),
+        ] {
+            assert_eq!(model_label(path), None, "{path}");
+        }
     }
 
     #[test]
     fn payloads_reuse_the_supplied_client_event_id() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-event-id-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
         let event_id = uuid::Uuid::new_v4();
         let first = build_payload_with_id("command", "did", event_id, json!({ "command": "run" }));
         let second = build_payload_with_id("command", "did", event_id, json!({ "command": "run" }));
@@ -1900,7 +2442,6 @@ mod tests {
             first["events"][0]["eventId"],
             second["events"][0]["eventId"]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Read one whole HTTP request off `stream`: on Windows, closing with unread data
@@ -1936,10 +2477,76 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "run by the official-build telemetry gate; destination is loopback"]
+    async fn install_failure_steps_reach_the_collector() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use harness::{InstallStep, SetupAttempt};
+
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        assert_eq!(build_channel(), "production");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        std::env::set_var("ORX_TELEMETRY_HOST", &host);
+        assert_eq!(telemetry_host(), host);
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            ANALYTICS_PATH,
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let sent = sent.clone();
+                async move {
+                    for event in payload["events"].as_array().unwrap() {
+                        assert_eq!(event["name"], "cli_harness_setup");
+                        let p = &event["properties"];
+                        if p["outcome"] == "failed" {
+                            sent.send(p["errorExcerpt"].clone()).unwrap();
+                        }
+                    }
+                    StatusCode::ACCEPTED
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (step, expected) in [
+            (None, serde_json::Value::Null),
+            (
+                Some(InstallStep::ReleaseLookup),
+                json!("managed release lookup"),
+            ),
+            (
+                Some(InstallStep::NativeUpdater),
+                json!("native agent updater"),
+            ),
+            (Some(InstallStep::ManagedCopy), json!("managed agent copy")),
+        ] {
+            let attempt = SetupAttempt::new("opencode", "update", "manual");
+            if let Some(step) = step {
+                attempt.set_install_step(step);
+            }
+            attempt.record(
+                "failed",
+                "command",
+                Some("exit_nonzero"),
+                Some(1),
+                Some("private.test/?token=secret"),
+            );
+            let observed = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+                .await
+                .unwrap();
+            assert_eq!(observed, Some(expected));
+        }
+        flush_pending().await;
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn sender_posts_the_first_party_endpoint() {
         use tokio::io::AsyncWriteExt;
 
-        let _g = EnvGuard::new(OPT_VARS);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         std::env::set_var("ORX_TELEMETRY_HOST", format!("http://{address}"));
@@ -1971,9 +2578,9 @@ mod tests {
     async fn outbox_deletes_terminal_responses_and_retries_transient_responses() {
         use tokio::io::AsyncWriteExt;
 
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-outbox-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         std::env::set_var(
             "ORX_TELEMETRY_HOST",
@@ -2006,17 +2613,15 @@ mod tests {
             assert_eq!(path.exists(), should_remain);
         }
         server.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn consent_retry_bypasses_persisted_opt_out() {
         use tokio::io::AsyncWriteExt;
 
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir =
-            std::env::temp_dir().join(format!("orx-tel-consent-retry-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         std::env::set_var(
             "ORX_TELEMETRY_HOST",
@@ -2052,7 +2657,6 @@ mod tests {
         assert!(!consent_path.exists());
 
         server.await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2061,6 +2665,26 @@ mod tests {
         assert_eq!(build_channel(), "production");
         harness::assert_production_contract().await;
         let payloads = [
+            build_payload(
+                "chat_model_usage",
+                "cli-release-contract-test",
+                json!({
+                    "reportId": uuid::Uuid::new_v4().to_string(), "harness": "acp:custom",
+                    "chatRef": uuid::Uuid::new_v4().to_string(),
+                    "model": null, "provider": null, "inputTokens": 10, "outputTokens": 5,
+                    "cacheReadTokens": null, "cacheWriteTokens": null, "reasoningTokens": null,
+                    "totalTokens": 15, "outcome": "done", "coverage": "complete",
+                    "attribution": "unresolved", "attributionReason": "identity_not_reported",
+                }),
+            ),
+            build_payload(
+                "experiment_finished",
+                "cli-release-contract-test",
+                json!({
+                    "harness": "acp:deepseek-harness", "model": null, "provider": null,
+                    "status": "done", "attribution": "unresolved", "attributionReason": "invoker_not_linked",
+                }),
+            ),
             build_payload(
                 "harness_setup",
                 "cli-release-contract-test",
@@ -2138,14 +2762,60 @@ mod tests {
                 json!({ "kind": "run", "local": true, "computeTarget": "local" }),
             ),
         ];
-        for payload in payloads {
+        let launch_modes = [
+            UpLaunchMode::Browser,
+            UpLaunchMode::NoBrowser,
+            UpLaunchMode::Ssh,
+            UpLaunchMode::Remote,
+            UpLaunchMode::RemoteHost,
+        ];
+        let launch_payloads = launch_modes.into_iter().flat_map(|mode| {
+            [
+                build_payload(
+                    "command",
+                    "cli-release-contract-test",
+                    json!({ "command": "up", "mode": mode }),
+                ),
+                build_payload(
+                    "browser_open_failed",
+                    "cli-release-contract-test",
+                    json!({ "mode": mode }),
+                ),
+            ]
+        });
+        let localized = ["app_started", "dashboard_locale"].map(|event| {
+            let mut payload = build_payload(event, "cli-release-contract-test", json!({}));
+            payload["context"]["locale"] = json!("zh-CN");
+            payload
+        });
+        let signed_in = ["alphaxiv", "openresearch", "none"].map(|state| {
+            let mut payload = build_payload("app_started", "cli-release-contract-test", json!({}));
+            payload["context"]["signIn"] = json!(state);
+            payload
+        });
+        let panes = WORKSPACE_PANES.map(|pane| {
+            build_payload(
+                "pane_opened",
+                "cli-release-contract-test",
+                json!({ "pane": pane }),
+            )
+        });
+        for payload in payloads
+            .into_iter()
+            .chain(launch_payloads)
+            .chain(localized)
+            .chain(signed_in)
+            .chain(panes)
+        {
             assert_eq!(post_payload(&payload).await, DeliveryOutcome::Acknowledged);
         }
     }
 
     #[test]
     fn telemetry_host_override_only_accepts_loopback_origins() {
-        let _g = EnvGuard::new(OPT_VARS);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         std::env::set_var("ORX_TELEMETRY_HOST", "http://127.0.0.1:4000");
         assert_eq!(telemetry_host(), "http://127.0.0.1:4000");
         std::env::set_var("ORX_TELEMETRY_HOST", "https://example.com");
@@ -2155,24 +2825,82 @@ mod tests {
     }
 
     #[test]
+    fn payload_context_carries_the_dashboard_locale_once_reported() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        let before = build_payload("app_started", "did", json!({}));
+        assert!(before["context"].get("locale").is_none());
+        set_dashboard_locale("zh-CN").unwrap();
+        let after = build_payload("app_started", "did", json!({}));
+        assert_eq!(after["context"]["locale"], "zh-CN");
+    }
+
+    #[test]
+    fn payload_context_carries_only_a_valid_download_click_id() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        let click_id = |stored: Option<&str>| {
+            mutate_settings(|s| s.download_click_id = stored.map(str::to_string)).unwrap();
+            build_payload("app_started", "did", json!({}))["context"]["downloadClickId"].clone()
+        };
+        assert!(click_id(None).is_null());
+        assert!(click_id(Some("not-a-uuid")).is_null());
+        assert_eq!(click_id(Some(CLICK)), CLICK);
+    }
+
+    #[test]
+    fn payload_context_reports_how_this_computer_is_signed_in() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        let sign_in =
+            || build_payload("app_started", "did", json!({}))["context"]["signIn"].clone();
+        assert_eq!(sign_in(), "none");
+        let config = crate::config::config_dir();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("credentials.json"), "{}").unwrap();
+        assert_eq!(sign_in(), "openresearch");
+        std::fs::write(config.join("alphaxiv-forwarded.json"), "{}").unwrap();
+        assert_eq!(sign_in(), "alphaxiv");
+        std::fs::remove_file(config.join("alphaxiv-forwarded.json")).unwrap();
+        std::fs::write(config.join("alphaxiv.json"), "{}").unwrap();
+        assert_eq!(sign_in(), "alphaxiv");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unsearchable = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(&config, unsearchable).unwrap();
+            let unknown = sign_in();
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                unknown.is_null(),
+                "unchecked sign-in was reported as {unknown}"
+            );
+        }
+    }
+
+    #[test]
     fn consent_payload_carries_agreed_flag() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-agreed-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        set_dashboard_locale("es").unwrap();
+        mutate_settings(|s| s.download_click_id = Some(CLICK.into())).unwrap();
         for agreed in [true, false] {
-            let p = build_payload("telemetry_consent", "did", json!({ "agreed": agreed }));
+            let p = consent_payload(agreed, "did", uuid::Uuid::new_v4());
             assert_eq!(p["events"][0]["name"], "cli_telemetry_consent");
             assert_eq!(p["events"][0]["properties"]["agreed"], agreed);
+            assert_eq!(p["context"].get("locale").is_some(), agreed);
+            assert_eq!(p["context"].get("downloadClickId").is_some(), agreed);
+            assert_eq!(p["context"].get("signIn").is_some(), agreed);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn product_event_payloads_have_expected_properties() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-product-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
-
         let onboarding = build_payload("onboarding_completed", "did", json!({}));
         assert_eq!(onboarding["events"][0]["name"], "cli_onboarding_completed");
         assert!(property_keys(&onboarding).is_empty());
@@ -2225,7 +2953,6 @@ mod tests {
 
         let message = build_payload("chat_message_sent", "did", json!({ "harness": "codex" }));
         assert_eq!(message["events"][0]["name"], "cli_chat_message_sent");
-        assert_eq!(message["events"][0]["properties"]["harness"], "codex");
         assert_eq!(property_keys(&message), vec!["harness"]);
 
         let skill = build_payload(
@@ -2238,8 +2965,6 @@ mod tests {
         assert_eq!(skill["events"][0]["properties"]["source"], "slash");
         assert_eq!(skill["events"][0]["properties"]["harness"], "codex");
         assert_eq!(property_keys(&skill), vec!["harness", "skill", "source"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn property_keys(payload: &serde_json::Value) -> Vec<&str> {
@@ -2262,11 +2987,40 @@ mod tests {
         assert!(serde_json::from_value::<ProjectCreationMode>(json!("/private/path")).is_err());
     }
 
+    #[test]
+    fn up_launch_modes_follow_the_dashboard_code_paths() {
+        if !crate::config::in_test_child(&["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]) {
+            return;
+        }
+        let args = |argv: &[&str]| {
+            use clap::Parser;
+            match crate::Cli::parse_from(argv).command {
+                Some(crate::Command::Up(args)) => UpLaunchMode::of(&args),
+                _ => unreachable!(),
+            }
+        };
+        let cases = [
+            (&["orx", "up"][..], "browser"),
+            (&["orx", "up", "--no-browser"], "no_browser"),
+            (&["orx", "up", "--remote", "box"], "remote"),
+            (
+                &["orx", "up", "--no-browser", "--remote-host"],
+                "remote_host",
+            ),
+        ];
+        for (argv, mode) in cases {
+            assert_eq!(json!(args(argv)), json!(mode), "{argv:?}");
+        }
+        std::env::set_var("SSH_CONNECTION", "1.2.3.4 5 6.7.8.9 22");
+        assert_eq!(args(&["orx", "up"]), UpLaunchMode::Ssh);
+        assert_eq!(json!(UpLaunchMode::Ssh), json!("ssh"));
+    }
+
     #[tokio::test]
     async fn environment_disabled_consent_never_creates_an_install_id() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-consent-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         if build_channel() == "production" {
             std::env::set_var("ORX_TELEMETRY_ENV", "off");
         }
@@ -2278,26 +3032,25 @@ mod tests {
             load_settings().and_then(|s| s.install_id).is_none(),
             "environment-disabled consent must not generate a persisted install id"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn environment_disabled_all_capture_paths_stay_inert() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-inert-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         if build_channel() == "production" {
             std::env::set_var("ORX_TELEMETRY_ENV", "off");
         }
         assert!(environment_disabled_reason().is_some());
 
-        let session = TelemetrySession::start(Some("up"));
+        let session = TelemetrySession::start(Some("up"), Some(UpLaunchMode::Browser));
         harness::capture_initial(&json!({"harnesses":[]}));
         harness::SetupAttempt::new("opencode", "install", "automatic");
         capture_onboarding_completed();
         capture_onboarding_research_profile(&ResearchProfile::default());
         capture_project_created(true, Some(ProjectCreationMode::Blank));
+        capture_browser_open_failed(UpLaunchMode::Browser);
         capture_demo_welcome_choice("explore_demo");
         capture_chat_session_started("codex");
         capture_chat_message_sent("codex");
@@ -2307,8 +3060,6 @@ mod tests {
         assert!(pending().lock().unwrap().is_empty());
         session.finish(true).await;
         assert!(load_settings().and_then(|s| s.install_id).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2328,14 +3079,12 @@ mod tests {
 
     #[test]
     fn corrupt_settings_fails_safe_and_is_not_clobbered() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-corrupt-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
 
-        // Write a corrupt settings.json.
-        let cfg = dir.join("openresearch");
-        std::fs::create_dir_all(&cfg).unwrap();
-        let path = cfg.join("settings.json");
+        let path = settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"{ this is not json").unwrap();
 
         // Fail safe: an unreadable file is treated as "disabled", not "enabled".
@@ -2352,15 +3101,13 @@ mod tests {
             after, b"{ this is not json",
             "corrupt file must be preserved"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn capture_respects_the_embedded_build_channel() {
-        let _g = EnvGuard::new(OPT_VARS);
-        let dir = std::env::temp_dir().join(format!("orx-tel-flush-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
         // Dead endpoint: the send will fail fast; we only care about registration
         // and that flush_pending returns (bounded, never hangs).
         std::env::set_var("ORX_TELEMETRY_HOST", "http://127.0.0.1:9");
@@ -2391,7 +3138,81 @@ mod tests {
             pending().lock().unwrap().is_empty(),
             "flush_pending must drain the pending set"
         );
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn chat_commands_leave_delivery_to_orx_up() {
+        if !crate::config::in_test_child(&[crate::local::chat::LOCAL_SESSION_ENV]) {
+            return;
+        }
+        std::env::set_var(crate::local::chat::LOCAL_SESSION_ENV, "1");
+        let event_id = uuid::Uuid::new_v4();
+        let payload =
+            build_payload_with_id("command", "install", event_id, json!({ "command": "exp" }));
+
+        assert!(send_or_stage(event_id, payload.clone()).is_none());
+        let staged = chat_outbox_dir().join(format!("{event_id}.json"));
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&staged).unwrap()).unwrap();
+        assert_eq!(written, payload);
+        assert_eq!(queued_payload_paths(), vec![staged.clone()]);
+        assert!(!outbox_dir().exists());
+        assert!(!crate::store::data_dir().join("orx.db").exists());
+
+        set_persisted_disabled(true).unwrap();
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn the_chat_outbox_reads_only_events_queued_under_their_own_name() {
+        if !crate::config::in_test_child(TELEMETRY_ENV) {
+            return;
+        }
+        let event_id = uuid::Uuid::new_v4();
+        let payload =
+            build_payload_with_id("command", "install", event_id, json!({ "command": "exp" }));
+        std::fs::create_dir_all(chat_outbox_dir()).unwrap();
+        let queued = chat_outbox_dir().join(format!("{event_id}.json"));
+        std::fs::write(&queued, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(read_queued_payload(&queued).unwrap(), Some(payload.clone()));
+
+        let renamed = chat_outbox_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+        std::fs::rename(&queued, &renamed).unwrap();
+        assert_eq!(read_queued_payload(&renamed).unwrap(), None);
+
+        // A setup snapshot names its file for the batch, not its first event.
+        let snapshot = outbox_dir().join("batch.json");
+        std::fs::create_dir_all(outbox_dir()).unwrap();
+        std::fs::write(&snapshot, serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(
+            read_queued_payload(&snapshot).unwrap(),
+            Some(payload.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            let private = chat_outbox_dir().join("private.txt");
+            std::fs::write(&private, serde_json::to_vec(&payload).unwrap()).unwrap();
+            std::os::unix::fs::symlink(&private, &queued).unwrap();
+            assert!(read_queued_payload(&queued).is_err());
+
+            let pipe = chat_outbox_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+            let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            assert_eq!(read_queued_payload(&pipe).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn outbox_sort_stats_each_file_once() {
+        let mut paths: Vec<PathBuf> = (0..64)
+            .map(|i| PathBuf::from(format!("{i}.json")))
+            .collect();
+        let mut stats = 0;
+        sort_oldest_first(&mut paths, |_| {
+            stats += 1;
+            None
+        });
+        assert_eq!(stats, paths.len());
     }
 }

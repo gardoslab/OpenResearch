@@ -1,8 +1,15 @@
-import { useQuery } from "@tanstack/react-query";
-import { getRunDiffQuery } from "../queries/files";
+import {
+  useContext,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import { WorkspaceDomContext } from "../WorkspaceDom";
+
 import { m } from "../paraglide/messages.js";
 import { getLocale } from "../paraglide/runtime.js";
-import { ltr } from "../i18n";
 // Floating detail card shown while hovering an experiment node in the tree.
 // Rendered through a portal at a fixed viewport position (never inside the
 // ReactFlow node: the canvas transform would scale it with zoom, and growing
@@ -11,22 +18,19 @@ import { ltr } from "../i18n";
 // node's own views, so keyboard/touch users lose a shortcut, not a capability.
 // Client-only (portals straight into document.body).
 
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { FolderTree, GitBranch, Terminal } from "lucide-react";
-import { parseDiff, type FileData } from "react-diff-view";
 import {
   backendJobLabel,
   backendKind,
-  fmtDuration,
   fmtNumber,
-  runDisplayStatus,
-  timeAgo,
   type Experiment,
   type Run,
 } from "../api";
 import { BackendBadge } from "./BackendLogos";
-import { countChanges } from "./GitDiff";
+import { RunDiffStat } from "./RunDiffStat";
+import { RunTiming } from "./RunTiming";
+import { noticeRun, runActive, runDisplay, runNotice, runResult } from "../runDisplay";
 import { StatusBadge } from "./StatusBadge";
 import { useMeasure, usePopoverPosition } from "./tourGeometry";
 import { tabOpenGestureHandlers, type TabOpenIntent } from "../tabPreview";
@@ -104,13 +108,6 @@ export function useHoverIntent(ref: RefObject<HTMLElement | null>, refreshKey: u
   return { rect, onMouseEnter, onMouseLeave, keepOpen };
 }
 
-interface DiffStat {
-  fileCount: number;
-  additions: number;
-  deletions: number;
-  truncated: boolean;
-}
-
 function fmtCreated(ms: number): string {
   const d = new Date(ms);
   const opts: Intl.DateTimeFormatOptions =
@@ -142,6 +139,9 @@ export function ExpHoverCard({
   onMouseEnter: () => void;
   onMouseLeave: () => void;
 }) {
+  const { portalContainer } = useContext(WorkspaceDomContext);
+
+
   const measure = useMeasure();
   // Prefer beside the node; on windows too narrow for either side, go
   // above/below — usePopoverPosition only clamps, and a clamped side
@@ -159,54 +159,25 @@ export function ExpHoverCard({
     { x: anchor.x, y: anchor.y, width: anchor.width, height: anchor.height, anchor: side, distance: GAP },
     measure,
   );
-  const diffRunId = exp.parentExperimentId && latestRun?.commitSha ? latestRun.id : null;
-  const { data: diff } = useQuery({ ...getRunDiffQuery(diffRunId ?? ""), enabled: Boolean(diffRunId), subscribed: Boolean(diffRunId) });
-  const diffStat = useMemo<DiffStat | null>(() => {
-    if (!diff) return null;
-    const p = diff;
-    let text = p.diff;
-    if (p.truncated) {
-      // The backend byte-caps mid-line, which can crash the parser (a cut
-      // inside an @@ header) — drop the trailing partial file so the
-      // counts stay honest lower bounds.
-      const cut = text.lastIndexOf("\ndiff --git ");
-      text = cut !== -1 ? text.slice(0, cut + 1) : text.slice(0, text.lastIndexOf("\n") + 1);
-    }
-    let files: FileData[] = [];
-    try {
-      files = text.trim() ? parseDiff(text) : [];
-    } catch {
-      return null; // malformed even after trimming — skip the row
-    }
-    // A truncated single-file diff can trim down to a bare header that
-    // parses as one file with no hunks; "≥ +0 −0 · 1+ files" is noise.
-    if (p.truncated && files.every((f) => f.hunks.length === 0)) return null;
-    let additions = 0;
-    let deletions = 0;
-    for (const f of files) {
-      const c = countChanges(f);
-      additions += c.additions;
-      deletions += c.deletions;
-    }
-    return { fileCount: files.length, additions, deletions, truncated: p.truncated };
-  }, [diff]);
 
-  const counts = { done: 0, failed: 0, cancelled: 0, live: 0 };
+  const counts = { done: 0, failed: 0, cancelled: 0, notFullyStopped: 0, live: 0 };
   for (const r of runs) {
     if (r.status === "done") counts.done += 1;
     else if (r.status === "failed") counts.failed += 1;
+    else if (runDisplay(r).status === "not_fully_stopped") counts.notFullyStopped += 1;
     else if (r.status === "cancelled") counts.cancelled += 1;
-    else counts.live += 1; // starting | running
+    else if (runActive(r.status)) counts.live += 1;
   }
-  const duration = latestRun
-    ? fmtDuration((latestRun.endedAt ?? Date.now()) - latestRun.createdAt)
-    : null;
   // Local runs leave resultMarkdown empty on success (the agent freezes its
   // findings into the experiment description instead); on failure it holds a
   // short error worth surfacing — but never in both slots at once.
-  const failureNote =
-    latestRun?.status === "failed" && latestRun.resultMarkdown ? latestRun.resultMarkdown : null;
-  const body = exp.description || (failureNote ? null : latestRun?.resultMarkdown) || null;
+  const result = latestRun ? runResult(latestRun) : null;
+  const failureNote = latestRun?.status === "failed" ? result : null;
+  const body = exp.description || (failureNote ? null : result) || null;
+  const attentionRun = noticeRun(runs);
+  const notice = attentionRun && runNotice(attentionRun);
+  // Legacy runs explain lost monitoring here; engine states read from the badge.
+  const monitoringError = notice?.kind === "monitoring" ? notice.error : null;
 
   // Clamped by default; "Show more" appears when the clamp actually hides
   // content and stays while expanded so "Show less" remains reachable.
@@ -225,7 +196,7 @@ export function ExpHoverCard({
   return createPortal(
     <div
       ref={measure.ref}
-      className="exp-hover-card fixed z-60 bg-background border border-border rounded-lg shadow-menu py-3.5 px-4 text-sm text-text [&_.hc-head]:flex [&_.hc-head]:items-baseline [&_.hc-head]:justify-between [&_.hc-head]:gap-2.5 [&_.hc-slug]:text-sm [&_.hc-slug]:font-semibold [&_.hc-slug]:min-w-0 [&_.hc-slug]:overflow-hidden [&_.hc-slug]:text-ellipsis [&_.hc-slug]:whitespace-nowrap [&_.hc-title]:mt-[3px] [&_.hc-title]:text-text [&_.hc-actions]:flex [&_.hc-actions]:items-center [&_.hc-actions]:gap-1.5 [&_.hc-actions]:mt-2.5 [&_.hc-actions_button]:inline-flex [&_.hc-actions_button]:items-center [&_.hc-actions_button]:justify-center [&_.hc-actions_button]:gap-[5px] [&_.hc-actions_button]:min-w-21 [&_.hc-actions_button]:py-1.5 [&_.hc-actions_button]:px-2.5 [&_.hc-actions_button]:border [&_.hc-actions_button]:border-border [&_.hc-actions_button]:rounded-md [&_.hc-actions_button]:bg-background [&_.hc-actions_button]:text-text [&_.hc-actions_button]:text-sm [&_.hc-actions_button]:font-medium [&_.hc-actions_button:hover]:border-border-hover-strong [&_.hc-actions_button:hover]:bg-canvas [&_.hc-body]:mt-2.5 [&_.hc-body]:border-t [&_.hc-body]:border-t-border-variant [&_.hc-body]:pt-2.5 [&_.hc-body]:leading-[1.6] [&_.hc-body]:whitespace-pre-line [&_.hc-body]:line-clamp-10 [&_.hc-body.expanded]:block [&_.hc-body.expanded]:line-clamp-none [&_.hc-body.expanded]:max-h-[45vh] [&_.hc-body.expanded]:overflow-y-auto [&_.hc-body.expanded]:overflow-x-hidden [&_.hc-body.expanded]:pb-1 [&_.hc-toggle]:mt-1 [&_.hc-toggle]:text-sm [&_.hc-toggle]:font-medium [&_.hc-toggle]:text-muted [&_.hc-toggle:hover]:text-text [&_.hc-failure]:mt-2 [&_.hc-failure]:text-accent-red [&_.hc-failure]:line-clamp-3 [&_.hc-stats]:mt-2.5 [&_.hc-stats]:border-t [&_.hc-stats]:border-t-border-variant [&_.hc-stats]:pt-2.5 [&_.hc-stats]:flex [&_.hc-stats]:items-center [&_.hc-stats]:gap-3 [&_.hc-stats]:flex-wrap [&_.hc-stats]:text-xs [&_.hc-stats]:text-text [&_.hc-git]:mt-2.5 [&_.hc-git]:pt-2 [&_.hc-git]:border-t [&_.hc-git]:border-t-border-variant [&_.hc-git]:text-xs [&_.hc-git]:text-text [&_.hc-git]:flex [&_.hc-git]:flex-col [&_.hc-git]:gap-1 [&_.hc-git-row]:flex [&_.hc-git-row]:items-center [&_.hc-git-row]:gap-2.5 [&_.hc-git-row]:flex-wrap [&_.hc-git-row]:min-w-0 [&_.hc-branch]:inline-flex [&_.hc-branch]:items-center [&_.hc-branch]:gap-1 [&_.hc-branch]:min-w-0 [&_.hc-branch]:overflow-hidden [&_.hc-branch]:text-ellipsis [&_.hc-branch]:whitespace-nowrap [&_.hc-foot]:mt-2 [&_.hc-foot]:flex [&_.hc-foot]:items-center [&_.hc-foot]:justify-between [&_.hc-foot]:gap-2.5 [&_.hc-foot]:text-xs [&_.hc-foot]:text-muted [&_.hc-foot_.hc-command]:min-w-0 [&_.hc-foot_.hc-command]:overflow-hidden [&_.hc-foot_.hc-command]:text-ellipsis [&_.hc-foot_.hc-command]:whitespace-nowrap"
+      className="exp-hover-card fixed z-60 bg-background border border-border rounded-lg shadow-menu py-3.5 px-4 text-sm text-text [&_.hc-head]:flex [&_.hc-head]:items-baseline [&_.hc-head]:justify-between [&_.hc-head]:gap-2.5 [&_.hc-slug]:text-sm [&_.hc-slug]:font-semibold [&_.hc-slug]:min-w-0 [&_.hc-slug]:overflow-hidden [&_.hc-slug]:text-ellipsis [&_.hc-slug]:whitespace-nowrap [&_.hc-title]:mt-1 [&_.hc-title]:text-text [&_.hc-actions]:flex [&_.hc-actions]:items-center [&_.hc-actions]:gap-1.5 [&_.hc-actions]:mt-2.5 [&_.hc-actions_button]:inline-flex [&_.hc-actions_button]:items-center [&_.hc-actions_button]:justify-center [&_.hc-actions_button]:gap-1 [&_.hc-actions_button]:min-w-21 [&_.hc-actions_button]:py-1.5 [&_.hc-actions_button]:px-2.5 [&_.hc-actions_button]:border [&_.hc-actions_button]:border-border [&_.hc-actions_button]:rounded-md [&_.hc-actions_button]:bg-background [&_.hc-actions_button]:text-text [&_.hc-actions_button]:text-sm [&_.hc-actions_button]:font-medium [&_.hc-actions_button:hover]:border-border-hover-strong [&_.hc-actions_button:hover]:bg-surface [&_.hc-body]:mt-2.5 [&_.hc-body]:border-t [&_.hc-body]:border-t-border-variant [&_.hc-body]:pt-2.5 [&_.hc-body]:leading-relaxed [&_.hc-body]:whitespace-pre-line [&_.hc-body]:line-clamp-10 [&_.hc-body.expanded]:block [&_.hc-body.expanded]:line-clamp-none [&_.hc-body.expanded]:max-h-[45vh] [&_.hc-body.expanded]:overflow-y-auto [&_.hc-body.expanded]:overflow-x-hidden [&_.hc-body.expanded]:pb-1 [&_.hc-toggle]:mt-1 [&_.hc-toggle]:text-sm [&_.hc-toggle]:font-medium [&_.hc-toggle]:text-muted [&_.hc-toggle:hover]:text-text [&_.hc-failure]:mt-2 [&_.hc-failure]:text-accent-red [&_.hc-failure]:line-clamp-3 [&_.hc-monitoring]:mt-2 [&_.hc-monitoring]:text-accent-amber [&_.hc-monitoring]:line-clamp-3 [&_.hc-stats]:mt-2.5 [&_.hc-stats]:border-t [&_.hc-stats]:border-t-border-variant [&_.hc-stats]:pt-2.5 [&_.hc-stats]:flex [&_.hc-stats]:items-center [&_.hc-stats]:gap-3 [&_.hc-stats]:flex-wrap [&_.hc-stats]:text-xs [&_.hc-stats]:text-text [&_.hc-git]:mt-2.5 [&_.hc-git]:pt-2 [&_.hc-git]:border-t [&_.hc-git]:border-t-border-variant [&_.hc-git]:text-xs [&_.hc-git]:text-text [&_.hc-git]:flex [&_.hc-git]:flex-col [&_.hc-git]:gap-1 [&_.hc-git-row]:flex [&_.hc-git-row]:items-center [&_.hc-git-row]:gap-2.5 [&_.hc-git-row]:flex-wrap [&_.hc-git-row]:min-w-0 [&_.hc-branch]:inline-flex [&_.hc-branch]:items-center [&_.hc-branch]:gap-1 [&_.hc-branch]:min-w-0 [&_.hc-branch]:overflow-hidden [&_.hc-branch]:text-ellipsis [&_.hc-branch]:whitespace-nowrap [&_.hc-foot]:mt-2 [&_.hc-foot]:flex [&_.hc-foot]:items-center [&_.hc-foot]:justify-between [&_.hc-foot]:gap-2.5 [&_.hc-foot]:text-xs [&_.hc-foot]:text-muted [&_.hc-foot_.hc-command]:min-w-0 [&_.hc-foot_.hc-command]:overflow-hidden [&_.hc-foot_.hc-command]:text-ellipsis [&_.hc-foot_.hc-command]:whitespace-nowrap"
       style={{
         width: CARD_W,
         left: x,
@@ -238,7 +209,7 @@ export function ExpHoverCard({
     >
       <div className="hc-head">
         <span className="hc-slug">{exp.slug}</span>
-        <StatusBadge status={latestRun ? runDisplayStatus(latestRun) : "idle"} />
+        {latestRun ? <StatusBadge {...runDisplay(latestRun)} /> : <StatusBadge status="idle" />}
       </div>
       {exp.title && <div className="hc-title">{exp.title}</div>}
       <div className="hc-actions">
@@ -247,7 +218,7 @@ export function ExpHoverCard({
             type="button"
             {...tabOpenGestureHandlers<HTMLButtonElement>(onOpenLogs)}
           >
-            <Terminal size={13} />
+            <Terminal size={14} />
             {m.exp_hover_card_logs()}
           </button>
         )}
@@ -255,7 +226,7 @@ export function ExpHoverCard({
           type="button"
           {...tabOpenGestureHandlers<HTMLButtonElement>(onOpenCode)}
         >
-          <FolderTree size={13} />
+          <FolderTree size={14} />
           {m.exp_hover_card_code()}
         </button>
       </div>
@@ -270,6 +241,11 @@ export function ExpHoverCard({
         </button>
       )}
       {failureNote && <div className="hc-failure">{failureNote}</div>}
+      {monitoringError && (
+        <div className="hc-monitoring" title={monitoringError}>
+          {monitoringError}
+        </div>
+      )}
       <div className="hc-stats">
         <span>
           {new Intl.ListFormat(getLocale(), { style: "short" }).format([
@@ -277,6 +253,7 @@ export function ExpHoverCard({
             ...(counts.done > 0 ? [m.hover_done_count({ count: fmtNumber(counts.done) })] : []),
             ...(counts.failed > 0 ? [m.hover_failed_count({ count: fmtNumber(counts.failed) })] : []),
             ...(counts.cancelled > 0 ? [m.hover_cancelled_count({ count: fmtNumber(counts.cancelled) })] : []),
+            ...(counts.notFullyStopped > 0 ? [m.hover_not_fully_stopped_count({ count: fmtNumber(counts.notFullyStopped) })] : []),
             ...(counts.live > 0 ? [m.hover_live_count({ count: fmtNumber(counts.live) })] : []),
           ])}
         </span>
@@ -289,8 +266,7 @@ export function ExpHoverCard({
             <CopyButton text={backendJobLabel(latestRun.backend)} title={m.md_copy()} />
           </span>
         )}
-        {duration && <span>{duration}</span>}
-        {latestRun && <span>{timeAgo(latestRun.createdAt)}</span>}
+        {latestRun && <RunTiming run={latestRun} />}
       </div>
       <div className="hc-git">
         <div className="hc-git-row">
@@ -304,30 +280,13 @@ export function ExpHoverCard({
             </span>
           )}
         </div>
-        {diffStat && diffStat.fileCount > 0 && (
-          <div
-            className="hc-git-row"
-            title={diffStat.truncated
-              ? m.a11y_committed_changes_truncated({ parent: ltr(parentSlug ?? "parent") })
-              : m.a11y_committed_changes({ parent: ltr(parentSlug ?? "parent") })}
-          >
-            <span>
-              {diffStat.truncated && "≥ "}
-              <span className="diff-stat-add text-accent-green">+{diffStat.additions}</span>{" "}
-              <span className="diff-stat-del text-accent-red">−{diffStat.deletions}</span>
-              {" · "}
-              {diffStat.fileCount === 1 && !diffStat.truncated
-                ? m.hover_one_file()
-                : diffStat.truncated ? m.hover_files_at_least({ count: fmtNumber(diffStat.fileCount) }) : m.hover_file_count({ count: fmtNumber(diffStat.fileCount) })}
-            </span>
-          </div>
-        )}
+        <RunDiffStat runId={exp.parentExperimentId && latestRun?.commitSha ? latestRun.id : null} parentSlug={parentSlug} />
       </div>
       <div className="hc-foot">
         <span className="hc-command font-mono">$ {exp.runCommand}</span>
         <span>{m.exp_hover_card_created()} {fmtCreated(exp.createdAt)}</span>
       </div>
     </div>,
-    document.body,
+    portalContainer ?? document.body,
   );
 }

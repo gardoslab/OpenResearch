@@ -1,4 +1,5 @@
 import type { ChatMessage, ChatPart, QueuedMessage } from "../api";
+import type { ChatEvent } from "../events";
 
 export interface ChatState {
   // Every branch of the transcript, not just the one on screen — switching
@@ -20,7 +21,7 @@ export type Action =
   // A `!` command just sent, shown running until the server's copy lands —
   // or, with `error`, the same card marked as never run.
   | { type: "localShell"; sessionId: string; id: string; command: string; error?: string }
-  | { type: "upsertMessage"; sessionId: string; message: ChatMessage }
+  | { type: "upsertMessage"; sessionId: string; message: ChatMessage; onlyIfMissing?: boolean }
   | {
     type: "optimisticUser";
     sessionId: string;
@@ -32,8 +33,49 @@ export type Action =
   | { type: "setQueued"; sessionId: string; items: QueuedMessage[] };
 
 export const LOCAL_PREFIX = "local-";
+/** A dashboard-side failure, never part of an agent turn. */
+export const LOCAL_ERROR_PART_ID = "local-error";
 /** Server-side `USER_SHELL_TOOL`: a composer `!` command on a user message. */
 export const SHELL_TOOL = "bash";
+
+export function inputSummaryChanged(event: ChatEvent, promptStates: Map<string, string>): boolean {
+  if (event.type === "session" || event.type === "sessionDeleted" || event.type === "branch") return true;
+  if (event.type !== "message") return false;
+  const key = JSON.stringify(event.message.parts.filter((part) => part.type === "prompt")
+    .map((part) => [part.id, part.prompt?.resolved]));
+  const previous = promptStates.get(event.message.id) ?? "[]";
+  if (key === "[]") promptStates.delete(event.message.id);
+  else promptStates.set(event.message.id, key);
+  return key !== previous;
+}
+
+/** The sent message as the transcript shows it until the server's copy lands. */
+export function optimisticUserMessage(
+  sent: Pick<Extract<Action, { type: "optimisticUser" }>, "text" | "attachments" | "annotations">,
+  parentId: string | null,
+): ChatMessage {
+  const parts: ChatPart[] = sent.text
+    ? [{ id: "p0", type: "text", text: sent.text }]
+    : [];
+  // Data URLs stand in until the server's copy arrives with file names.
+  sent.attachments.forEach((a, i) =>
+    parts.push({ id: `img${i}`, type: "image", text: a.url, name: a.name }),
+  );
+  sent.annotations.forEach((annotation, i) =>
+    parts.push({
+      id: `annotation${i}`,
+      type: "annotation",
+      text: annotation.text,
+    }),
+  );
+  return {
+    id: `${LOCAL_PREFIX}${Date.now()}`,
+    role: "user",
+    parts,
+    createdAt: Date.now(),
+    parentId,
+  };
+}
 
 function upsertMessage(list: ChatMessage[], message: ChatMessage): ChatMessage[] {
   const i = list.findIndex((m) => m.id === message.id);
@@ -55,6 +97,7 @@ export function reducer(state: ChatState, action: Exclude<Action, { type: "busy"
       // not drag the branch pointer backwards — only a message we have not seen
       // extends the branch it arrived on.
       const known = list.some((m) => m.id === action.message.id);
+      if (known && action.onlyIfMissing) return state;
       const leaf = state.activeLeafBySession[action.sessionId] ?? null;
       const replacesOptimistic =
         action.message.role === "user" && leaf !== null && leaf.startsWith(LOCAL_PREFIX);
@@ -80,7 +123,7 @@ export function reducer(state: ChatState, action: Exclude<Action, { type: "busy"
         id: `${LOCAL_PREFIX}senderr-${Date.now()}`,
         role: "assistant",
         parts: [
-          { id: "p0", type: "tool", tool: "error", state: { status: "error", error: action.text } },
+          { id: LOCAL_ERROR_PART_ID, type: "tool", tool: "error", state: { status: "error", error: action.text } },
         ],
         createdAt: Date.now(),
         // Sit on the branch that is showing, not at the root of a new one.
@@ -136,27 +179,7 @@ export function reducer(state: ChatState, action: Exclude<Action, { type: "busy"
       };
     case "optimisticUser": {
       const list = state.messagesBySession[action.sessionId] ?? [];
-      const parts: ChatPart[] = action.text
-        ? [{ id: "p0", type: "text", text: action.text }]
-        : [];
-      // Data URLs stand in until the server's copy arrives with file names.
-      action.attachments.forEach((a, i) =>
-        parts.push({ id: `img${i}`, type: "image", text: a.url, name: a.name }),
-      );
-      action.annotations.forEach((annotation, i) =>
-        parts.push({
-          id: `annotation${i}`,
-          type: "annotation",
-          text: annotation.text,
-        }),
-      );
-      const msg: ChatMessage = {
-        id: `${LOCAL_PREFIX}${Date.now()}`,
-        role: "user",
-        parts,
-        createdAt: Date.now(),
-        parentId: state.activeLeafBySession[action.sessionId] ?? null,
-      };
+      const msg = optimisticUserMessage(action, state.activeLeafBySession[action.sessionId] ?? null);
       return {
         ...state,
         messagesBySession: { ...state.messagesBySession, [action.sessionId]: [...list, msg] },

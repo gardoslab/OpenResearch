@@ -1,6 +1,6 @@
 ---
 name: orx-ui
-description: "Show an interactive widget in the chat and get the user's choice back: compare outputs from several models or configurations side by side, review images or videos, pick a winner, adjust a plot's parameters before publishing. Use when a decision is easier to make by looking and clicking than by reading text; not for static results, which belong in a report."
+description: "Show an interactive widget in the chat and get the user's choice back: compare outputs side by side, review images. Use when looking and clicking beats reading; not for static results."
 ---
 
 A fenced block whose language is `orx-ui` renders as a live HTML page inside the

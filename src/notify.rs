@@ -53,7 +53,7 @@ pub trait NotificationProvider: Send + Sync {
 
 fn http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
+    CLIENT.get_or_init(|| crate::net::remote_client().build().unwrap_or_default())
 }
 
 /// Posts to a Slack Incoming Webhook. The payload's `"text"` field is sent
@@ -410,6 +410,7 @@ mod tests {
                 commit_sha: None,
                 result_markdown: None,
                 cancel_requested: false,
+                cancel_reason: None,
                 chat_session_id: None,
             })
             .unwrap();

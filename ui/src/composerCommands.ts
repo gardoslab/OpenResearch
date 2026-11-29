@@ -2,7 +2,12 @@ import type { SkillInfo } from "./api";
 import { m } from "./paraglide/messages.js";
 
 export function commandDisplayName(name: string): string {
-  return name.charAt(0).toUpperCase() + name.slice(1).replaceAll("-", " ");
+  const base = name.split("@")[0].replace(/[~^]$/, "");
+  return base.charAt(0).toUpperCase() + base.slice(1).replaceAll("-", " ");
+}
+
+export function canonicalSkillName(name: string): string {
+  return name.replace(/@personal$|\^$/, "@u").replace(/@project$|~$/, "@p");
 }
 
 export function commandLabel(skill: SkillInfo): string {
@@ -10,7 +15,7 @@ export function commandLabel(skill: SkillInfo): string {
 }
 
 /** Built-in commands the dashboard runs instead of sending, same on every harness. */
-export const COMPOSER_COMMANDS = ["plan", "goal", "new", "resume", "model", "compact", "copy", "export"] as const;
+export const COMPOSER_COMMANDS = ["plan", "goal", "new", "resume", "model", "compact", "copy", "export", "side"] as const;
 
 export type ComposerCommandName = (typeof COMPOSER_COMMANDS)[number];
 
@@ -23,13 +28,16 @@ const COMMAND_DESCRIPTIONS: Record<ComposerCommandName, () => string> = {
   compact: () => m.compact_command_description(),
   copy: () => m.copy_command_description(),
   export: () => m.export_command_description(),
+  side: () => m.side_command_description(),
 };
 
-function composerCommand(name: ComposerCommandName): SkillInfo {
+function composerCommand(name: ComposerCommandName, supportsCompaction: boolean): SkillInfo {
+  const disabled = name === "compact" && !supportsCompaction;
   return {
     name,
+    disabled,
     get description() {
-      return COMMAND_DESCRIPTIONS[name]();
+      return disabled ? m.chat_compact_unsupported() : COMMAND_DESCRIPTIONS[name]();
     },
     source: "command",
   };
@@ -114,20 +122,11 @@ export function insertSlashCommand(
   text: string,
   context: SlashCommandContext,
   name: string,
-  marginSpaces = 1,
 ): { text: string; cursor: number } {
-  const margin = " ".repeat(marginSpaces);
   const before = text.slice(0, context.start);
   let after = text.slice(context.end);
-  if (!after) {
-    after = margin;
-  } else if (!after.startsWith("\n")) {
-    const leading = /^[ \t]+/.exec(after)?.[0];
-    after = leading
-      ? `${leading.length >= marginSpaces ? leading : margin}${after.slice(leading.length)}`
-      : margin + after;
-  }
-  // The caret lands past the reserved inline margin, where surrounding prose continues.
+  if (!/^\s/.test(after)) after = ` ${after}`;
+  // The caret lands past the space, where surrounding prose continues.
   const gap = /^[ \t]+/.exec(after)?.[0].length ?? 0;
   return {
     text: `${before}/${name}${after}`,
@@ -161,11 +160,11 @@ function availableCommands(
 export function commandsForHarness(
   skills: SkillInfo[],
   planActivation: "permission" | "command" | null | undefined,
+  supportsCompaction = false,
 ): SkillInfo[] {
-  // Every skill is inserted and resolved by its bare name, a plugin's included,
-  // so one sharing a command's name (or alias) would shadow it.
+  // Keep dashboard commands ahead of skills with the same name or alias.
   const availableSkills = skills.filter((skill) => !resolveComposerCommand(skill.name));
-  for (const name of availableCommands(planActivation)) availableSkills.push(composerCommand(name));
+  for (const name of availableCommands(planActivation)) availableSkills.push(composerCommand(name, supportsCompaction));
   return availableSkills.sort((a, b) => {
     const group = Number(b.source === "command") - Number(a.source === "command");
     return group || commandLabel(a).localeCompare(commandLabel(b), undefined, { sensitivity: "base" });
@@ -173,10 +172,11 @@ export function commandsForHarness(
 }
 
 /** Commands that read the rest of the message: Plan as the prompt to plan,
- * Goal as the goal to keep. The rest run only as a whole message, so prose
- * mentioning `/export` or asking what `/clear` does still reaches the agent. */
+ * Goal as the goal to keep, Side as the side chat's first question. The rest
+ * run only as a whole message, so prose mentioning `/export` or asking what
+ * `/clear` does still reaches the agent. */
 export function takesArgument(name: ComposerCommandName): boolean {
-  return name === "plan" || name === "goal";
+  return name === "plan" || name === "goal" || name === "side";
 }
 
 /** The command a typed message runs instead of sending, minus its token. */
@@ -189,8 +189,8 @@ export function parseComposerCommand(
     if (name === "plan") {
       const token = new RegExp(`(^|\\s)\\/(?:${spellings})(?=\\s|$)`, "gi");
       if (token.test(text)) return { name, prompt: text.replace(token, "").trim() };
-    } else if (name === "goal") {
-      // Anchored: a goal is what follows the token, so `/goal` must lead.
+    } else if (name === "goal" || name === "side") {
+      // Anchored: the argument is what follows the token, so the token must lead.
       const token = new RegExp(`^\\/(?:${spellings})(?=\\s|$)`, "i");
       if (token.test(text.trim())) {
         return { name, prompt: text.trim().replace(token, "").trim() };

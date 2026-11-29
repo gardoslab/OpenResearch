@@ -29,6 +29,8 @@
 
 use std::collections::HashMap;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use orx_host_proto::{ByteRange, FileIdent, LogFile, LogInfo, LogPage, MAX_PAGE_LEN};
 use serde::{Deserialize, Serialize};
 
 use super::ssh::{self, sh_quote, ssh_run, SecondFactor, SshTarget};
@@ -538,7 +540,7 @@ fn render_exports(env: &HashMap<String, String>) -> String {
 fn render_qsub_script(spec: &SgeJobSpec) -> String {
     let dir = &spec.dir;
     let mut directives = vec![
-        format!("#$ -N orx-{}", &spec.run_id[..spec.run_id.len().min(8)]),
+        format!("#$ -N orx-{}", spec.run_id),
         // Absolute, not `-cwd`. `-cwd` would work (qsub runs from inside the
         // run dir) but its failure mode is silent and catastrophic: anything
         // that perturbs the invocation cwd lands stdout, stderr and exit_code
@@ -631,6 +633,10 @@ pub async fn run_job(spec: &SgeJobSpec) -> Result<String> {
     let target = login(&spec.host);
     let dir = ssh::remote_path(&spec.dir);
 
+    if let Some(job_id) = recover_job_id(&spec.host, &spec.dir, &spec.run_id).await? {
+        return Ok(job_id);
+    }
+
     // Owner-only: the script embeds tokens.
     ssh_run(
         &target,
@@ -638,10 +644,115 @@ pub async fn run_job(spec: &SgeJobSpec) -> Result<String> {
         Some(&render_qsub_script(spec)),
     )
     .await?;
-    let out = ssh_run(&target, &format!("cd {dir} && qsub -terse job.qsub"), None)
+    let cmd = format!(
+        "cd {dir} && \
+         if [ -s job_id ]; then cat job_id; \
+         else output=$(qsub -terse job.qsub) || {{ echo \"$output\"; exit 1; }}; \
+         id=$(printf '%s\\n' \"$output\" | awk 'NF {{ line=$0 }} END {{ split(line, a, \".\"); \
+           if (a[1] ~ /^[0-9]+$/) print a[1]; else exit 1 }}') || {{ echo \"$output\"; exit 1; }}; \
+         tmp=job_id.tmp.$$; printf '%s\\n' \"$id\" > \"$tmp\" && mv \"$tmp\" job_id && printf '%s\\n' \"$id\"; fi"
+    );
+    let out = ssh_run(&target, &cmd, None)
         .await
-        .map_err(|e| anyhow!("qsub failed: {e}"))?;
+        .map_err(|e| anyhow!("qsub outcome is unknown: {e}"))?;
     parse_job_id(&out)
+}
+
+/// Reattach by the receipt written immediately after submission, or by the
+/// run-unique SGE job name if the client lost its connection before reading it.
+pub async fn recover_job_id(host: &str, dir: &str, run_id: &str) -> Result<Option<String>> {
+    let dir = ssh::remote_path(dir);
+    let name = sh_quote(&format!("orx-{run_id}"));
+    let cmd = format!(
+        "d={dir}; \
+         if [ -s \"$d/job_id\" ]; then cat \"$d/job_id\"; \
+         else qstat -u \"$(id -un)\" 2>/dev/null | awk -v n={name} '$3==n{{print $1; exit}}'; fi"
+    );
+    let out = ssh_run(&login(host), &cmd, None).await?;
+    let out = out.trim();
+    if out.is_empty() {
+        return Ok(None);
+    }
+    parse_job_id(out).map(Some)
+}
+
+/// Read one byte page of a cluster log. Base64 keeps arbitrary log bytes intact
+/// across the SSH command's text output.
+pub async fn read_log_page(
+    host: &str,
+    dir: &str,
+    file: LogFile,
+    range: &ByteRange,
+    ident: Option<&FileIdent>,
+) -> Result<LogPage> {
+    if range.end < range.start || range.end - range.start > MAX_PAGE_LEN {
+        return Err(anyhow!("Invalid log range"));
+    }
+    let file = match file {
+        LogFile::Log => "log",
+        LogFile::Notify => "notify",
+    };
+    let path = ssh::remote_path(&format!("{}/{}", dir.trim_end_matches('/'), file));
+    let cmd = if range.start >= i64::MAX as u64 {
+        // The engine uses a very large range start as a metadata-only probe.
+        format!(
+            "f={path}; if [ ! -f \"$f\" ]; then printf 'MISSING\\n'; exit 0; fi; \
+             stat -Lc '%d %i %s' \"$f\"; printf '\\n'"
+        )
+    } else {
+        format!(
+            "f={path}; if [ ! -f \"$f\" ]; then printf 'MISSING\\n'; exit 0; fi; \
+             stat -Lc '%d %i %s' \"$f\" || exit 1; \
+             size=$(stat -Lc '%s' \"$f\") || exit 1; \
+             if [ {start} -lt \"$size\" ]; then \
+               n=$((size - {start})); [ \"$n\" -gt {count} ] && n={count}; \
+               tail -c +$(({start} + 1)) \"$f\" | head -c \"$n\" | base64 | tr -d '\\n'; \
+             fi; printf '\\n'",
+            start = range.start,
+            count = range.end - range.start,
+        )
+    };
+    let out = ssh_run(&login(host), &cmd, None).await?;
+    let Some((header, body)) = out.split_once('\n') else {
+        return Err(anyhow!("SGE returned an invalid log page"));
+    };
+    if header.trim() == "MISSING" {
+        return Ok(LogPage::Reset { info: None });
+    }
+    let mut fields = header.split_whitespace();
+    let info = LogInfo {
+        ident: FileIdent {
+            dev: fields
+                .next()
+                .ok_or_else(|| anyhow!("SGE log page omitted its device identity"))?
+                .parse()?,
+            ino: fields
+                .next()
+                .ok_or_else(|| anyhow!("SGE log page omitted its inode identity"))?
+                .parse()?,
+        },
+        len: fields
+            .next()
+            .ok_or_else(|| anyhow!("SGE log page omitted its length"))?
+            .parse()?,
+    };
+    if ident.is_some_and(|ident| ident != &info.ident) || range.start > info.len {
+        return Ok(LogPage::Reset { info: Some(info) });
+    }
+    let end = range.end.min(info.len);
+    let encoded = body.trim();
+    let bytes = if encoded.is_empty() {
+        Vec::new()
+    } else {
+        STANDARD.decode(encoded)?
+    };
+    Ok(LogPage::Data {
+        len: Some(info.len),
+        ident: info.ident,
+        start: range.start,
+        bytes,
+        eof: end >= info.len,
+    })
 }
 
 /// Job state in the shared stage vocabulary (see `jobs::stage_to_run_status`),
@@ -933,7 +1044,7 @@ mod tests {
         // A LOGIN shell: SGE execs the shebang with a bare environment, so a
         // plain `bash` would leave SCC users with no `module` command.
         assert!(script.starts_with("#!/bin/bash -l\n"), "{script}");
-        assert!(script.contains("#$ -N orx-01234567\n"));
+        assert!(script.contains("#$ -N orx-0123456789abcdef\n"));
         assert!(script.contains("#$ -j y\n"));
         assert!(script.contains("#$ -r n\n"));
         assert!(script.contains("#$ -m n\n"));
@@ -1287,16 +1398,15 @@ mod tests {
         assert_eq!(map_inspect_token("nonsense").stage, "RUNNING");
     }
 
-    /// Eqw is terminal in effect, but the SUPERVISOR owns that escalation (it
-    /// fetches the reason and qdels the job), so the mapper must not report a
-    /// stage the shared terminal check would act on.
+    /// Eqw is terminal in effect, but the engine adapter owns that escalation
+    /// (it fetches the reason and qdels the job), so the mapper must not report
+    /// a stage the shared terminal check would act on.
     #[test]
-    fn eqw_is_blocked_and_not_terminal_to_the_shared_checker() {
+    fn eqw_is_blocked_rather_than_running() {
         for blocked in ["QS Eqw", "QS Ehqw", "QS EhRqw"] {
             assert_eq!(map_inspect_token(blocked).stage, "BLOCKED", "{blocked}");
         }
-        assert!(!crate::jobs::is_terminal_stage("BLOCKED"));
-        assert!(!crate::jobs::is_terminal_stage("GONE"));
+        assert_eq!(map_inspect_token("GONE").stage, "GONE");
     }
 
     #[test]
@@ -1479,22 +1589,20 @@ mod tests {
         let done = poll(dir_a.clone(), job_a.clone(), &["COMPLETED", "ERROR"]).await;
         assert_eq!(done.stage, "COMPLETED", "message: {:?}", done.message);
 
-        let mut lines = Vec::new();
-        ssh::stream_logs(
+        let log = ssh::ssh_run(
             &login(&host),
-            &dir_a,
-            0,
-            std::time::Duration::from_secs(5),
-            &mut |l: &str| lines.push(l.to_string()),
+            &format!("cat {}/log", ssh::remote_path(&dir_a)),
+            None,
         )
         .await
         .unwrap();
-        assert!(lines.iter().any(|l| l == "hello-from-sge"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "env=1"), "{lines:?}");
+        let lines: Vec<_> = log.lines().collect();
+        assert!(lines.contains(&"hello-from-sge"), "{lines:?}");
+        assert!(lines.contains(&"env=1"), "{lines:?}");
         // Proves the `#!/bin/bash -l` choice: without a login shell SCC users
         // have no `module`, and every modules-based run would break.
         assert!(
-            lines.iter().any(|l| l == "module-ok"),
+            lines.contains(&"module-ok"),
             "the login shell did not provide `module`: {lines:?}"
         );
         // Proves `#$ -wd` took effect rather than defaulting to $HOME: the

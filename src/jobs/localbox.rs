@@ -1,22 +1,18 @@
-//! Local backend — run an experiment as a detached process on this machine.
-//!
-//! The no-transport twin of `jobs/ssh.rs`: same run-dir layout
-//!   run.sh      the launcher (exported env + clone-and-run payload)
-//!   log         merged stdout/stderr
-//!   pid         the detached process-group leader
-//!   exit_code   written when the payload finishes
-//! but under the orx data dir (`<data dir>/local-runs/<run_id>/`) instead of a
-//! remote `~/.orx/runs/`. A restarted `orx supervise` reattaches purely from
-//! that directory.
-
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::{anyhow, Result};
-use crate::jobs::ssh::{sh_quote, JobState};
+
+#[derive(Debug, Clone)]
+pub struct JobState {
+    pub stage: String,
+    pub message: Option<String>,
+    pub exit_code: Option<i32>,
+}
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod python;
+#[cfg(windows)]
+pub(crate) mod windows;
 
 /// The run's working directory: `<data dir>/local-runs/<run id>`.
 pub fn run_dir(run_id: &str) -> PathBuf {
@@ -28,95 +24,58 @@ pub fn run_dir(run_id: &str) -> PathBuf {
     crate::store::data_dir().join("local-runs").join(safe)
 }
 
-pub struct LocalJobSpec {
-    /// Names the run dir `<data dir>/local-runs/<run_id>`.
-    pub run_id: String,
-    /// The shared clone-and-run payload (`bash` script body).
-    pub script: String,
-    /// Exported inside run.sh (tokens, synced env) — written owner-only.
-    pub env: HashMap<String, String>,
-    /// Inherited by the controller without being written into run.sh.
-    pub secret_env: HashMap<String, String>,
-}
-
-/// Submit the job: write run.sh, launch it detached in its own process group
-/// (pid == pgid, so cancel can TERM the whole tree), record the pid. Returns
-/// the run dir — the reattach handle stored on the descriptor.
-pub fn run_job(spec: &LocalJobSpec) -> Result<PathBuf> {
-    let dir = run_dir(&spec.run_id);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| anyhow!("Could not create {}: {}", dir.display(), e))?;
-    let env = super::default_python_env(&spec.env);
-    let exports: String = env
-        .iter()
-        .map(|(k, v)| format!("export {}={}", k, sh_quote(v)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Same subshell shape as the ssh backend: an `exit`/`set -e` failure inside
-    // `( … )` ends the subshell, not run.sh, so exit_code is always written.
-    let run_sh = format!(
-        "#!/usr/bin/env bash\n{exports}\ncd {dir} || exit 97\n(\n{script}\n) > log 2>&1\necho $? > exit_code\n",
-        dir = sh_quote(&crate::local::bash::bash_path(&dir)),
-        script = spec.script,
-    );
-    let run_sh_path = dir.join("run.sh");
-    std::fs::write(&run_sh_path, run_sh)
-        .map_err(|e| anyhow!("Could not write {}: {}", run_sh_path.display(), e))?;
-    #[cfg(unix)]
-    {
-        // run.sh carries exported tokens — keep both it and the dir owner-only.
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&run_sh_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    let mut cmd = std::process::Command::new(crate::local::bash::program());
-    if let Some(path) =
-        crate::local::bash::path_with_toolchain(crate::local::shell_env::search_path())
-    {
-        cmd.env("PATH", path);
-    }
-    cmd.arg("run.sh")
-        .envs(&spec.secret_env)
-        .current_dir(&dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    windows::spawn(&mut cmd, &dir).map_err(|e| anyhow!("Could not launch the local run: {}", e))?;
-    #[cfg(not(windows))]
-    {
-        let child = cmd
-            .spawn()
-            .map_err(|e| anyhow!("Could not launch the local run: {}", e))?;
-        std::fs::write(dir.join("pid"), format!("{}\n", child.id()))
-            .map_err(|e| anyhow!("Could not record the run's pid: {}", e))?;
-    }
-    Ok(dir)
-}
-
-/// Is the recorded process still alive? `ps` rather than `kill -0`: a zombie
-/// (dead but not yet reaped by a still-living spawner) answers `kill -0` yet
-/// is not running. No libc dependency; works on macOS and Linux.
+/// The unique script path distinguishes a run from an unrelated process reusing its PID.
 #[cfg(not(windows))]
-fn pid_alive(pid: &str) -> bool {
-    match std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", pid])
+fn run_alive(dir: &Path, pid: &str) -> bool {
+    run_alive_via("ps", dir, pid)
+}
+
+#[cfg(not(windows))]
+fn run_alive_via(ps: &str, dir: &Path, pid: &str) -> bool {
+    let Ok(output) = crate::process::command(ps)
+        .args(["-ww", "-o", "stat=,command=", "-p", pid])
         .stderr(std::process::Stdio::null())
         .output()
-    {
-        Ok(o) if o.status.success() => {
-            let stat = String::from_utf8_lossy(&o.stdout);
-            let stat = stat.trim();
-            !stat.is_empty() && !stat.starts_with('Z')
-        }
-        _ => false,
+    else {
+        // Agent sandboxes (Codex's seatbelt) refuse to exec setuid `ps`; this probe cannot rule out PID reuse.
+        return pid_alive(pid);
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some((stat, command)) = text.trim().split_once(char::is_whitespace) else {
+        return false;
+    };
+    if stat.starts_with('Z') {
+        return false;
     }
+    match std::fs::read_to_string(dir.join("pid_script")) {
+        Ok(script) => command
+            .strip_suffix(&script)
+            .is_some_and(|prefix| prefix.ends_with(' ')),
+        // Runs launched before pid_script existed still use their original PID contract.
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(not(windows))]
+fn pid_alive(pid: &str) -> bool {
+    let Ok(pid) = pid.parse::<libc::pid_t>() else {
+        return false;
+    };
+    // pid > 0 excludes group and broadcast targets.
+    pid > 0 && signal_target_exists(pid)
+}
+
+/// EPERM still means the target exists, just not one we may signal.
+#[cfg(not(windows))]
+fn signal_target_exists(target: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks existence; callers exclude broadcast targets.
+    (unsafe { libc::kill(target, 0) }) == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn run_alive(_dir: &Path, pid: &str) -> bool {
+    pid_alive(pid)
 }
 
 /// Windows has no `ps`. A zero-timeout wait, not the exit code, where a real 259 reads as live.
@@ -144,7 +103,7 @@ fn pid_alive(pid: &str) -> bool {
 
 /// The terminal state recorded in exit_code, if any. An empty file is run.sh
 /// mid-write (`>` truncates before the code lands) — not terminal yet.
-fn exit_code_state(dir: &Path) -> Option<JobState> {
+pub(crate) fn exit_code_state(dir: &Path) -> Option<JobState> {
     let raw = std::fs::read_to_string(dir.join("exit_code")).ok()?;
     let raw = raw.trim();
     if raw.is_empty() {
@@ -155,11 +114,13 @@ fn exit_code_state(dir: &Path) -> Option<JobState> {
         JobState {
             stage: "COMPLETED".into(),
             message: None,
+            exit_code: Some(code),
         }
     } else {
         JobState {
             stage: "ERROR".into(),
             message: Some(format!("exited with code {code}")),
+            exit_code: Some(code),
         }
     })
 }
@@ -172,9 +133,10 @@ pub fn inspect_job(dir: &Path) -> JobState {
         return state;
     }
     match std::fs::read_to_string(dir.join("pid")) {
-        Ok(pid) if pid_alive(pid.trim()) => JobState {
+        Ok(pid) if run_alive(dir, pid.trim()) => JobState {
             stage: "RUNNING".into(),
             message: None,
+            exit_code: None,
         },
         // Dead pid: run.sh may have written exit_code and exited between the
         // check above and the ps probe — re-read before calling it killed.
@@ -193,47 +155,116 @@ pub fn inspect_job(dir: &Path) -> JobState {
                 return JobState {
                     stage: "RUNNING".into(),
                     message: None,
+                    exit_code: None,
                 };
             }
             JobState {
                 stage: "ERROR".into(),
                 message: Some("process died without an exit code (killed?)".into()),
+                exit_code: None,
             }
         }
         // pid not written yet — just starting.
         Err(_) => JobState {
             stage: "RUNNING".into(),
             message: None,
+            exit_code: None,
         },
     }
 }
 
-/// One poll of the log past `skip` lines (the supervisor loops every ~2s).
-/// A missing log file just means the payload hasn't printed yet.
-pub fn stream_logs(dir: &Path, skip: u64, sink: &mut (dyn FnMut(&str) + Send)) -> Result<u64> {
-    let content = match std::fs::read_to_string(dir.join("log")) {
-        Ok(c) => c,
-        Err(_) => return Ok(skip),
-    };
-    let mut seen = skip;
-    for line in content.lines().skip(skip as usize) {
-        seen += 1;
-        sink(line);
+const LINGERING_GROUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Whether the run may still have live processes, including a group lingering after exit_code.
+/// Called only while submission is excluded and a supervisor lock is checked separately.
+pub fn orphaned_job_is_running(dir: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    if dir.join("launch.json").try_exists()? || dir.join("wrapper.json").try_exists()? {
+        return Ok(orx_host::wrapper::has_live_processes(dir)?);
     }
-    Ok(seen)
+    #[cfg(windows)]
+    if dir.join("windows_job").try_exists()? {
+        return Ok(windows::job_is_running(dir)?);
+    }
+    if exit_code_state(dir).is_some() {
+        // Children may outlive exit_code briefly; after the window a live PGID is likely reused.
+        let age = std::fs::metadata(dir.join("exit_code"))?
+            .modified()?
+            .elapsed()
+            .unwrap_or_default();
+        return Ok(age < LINGERING_GROUP_WINDOW && process_group_alive(dir));
+    }
+    match std::fs::read_to_string(dir.join("pid")) {
+        Ok(_) => return Ok(inspect_job(dir).stage == "RUNNING"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(not(windows))]
+    {
+        let script = match dir.join("run.sh").canonicalize() {
+            Ok(script) => script,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let output = crate::process::command("ps")
+            .args(["-A", "-ww", "-o", "stat=,command="])
+            .output()?;
+        if !output.status.success() {
+            return Err(anyhow!("Could not inspect orphaned local processes"));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.trim()
+                .split_once(char::is_whitespace)
+                .is_some_and(|(stat, command)| {
+                    !stat.starts_with('Z')
+                        && command
+                            .strip_suffix(script.to_string_lossy().as_ref())
+                            .is_some_and(|prefix| prefix.ends_with(' '))
+                })
+        }))
+    }
+    #[cfg(windows)]
+    // The native launcher records its PID before resuming the suspended process.
+    Ok(false)
+}
+
+/// Whether any process remains in the run's group (pgid == recorded pid).
+#[cfg(not(windows))]
+pub(crate) fn process_group_alive(dir: &Path) -> bool {
+    let Ok(pid) = std::fs::read_to_string(dir.join("pid")) else {
+        return false;
+    };
+    let Ok(group) = pid.trim().parse::<libc::pid_t>() else {
+        return false;
+    };
+    // -1 would broadcast to every process.
+    group > 1 && signal_target_exists(-group)
+}
+
+/// Windows cancel waits for an empty job object; deleting files a survivor holds open fails and is retried.
+#[cfg(windows)]
+pub(crate) fn process_group_alive(dir: &Path) -> bool {
+    if dir.join("windows_job").exists() {
+        windows::job_is_running(dir).unwrap_or(true)
+    } else {
+        false
+    }
 }
 
 /// TERM the process group (pid == pgid), else the pid alone; on Windows, the process tree.
 pub fn cancel_job(dir: &Path) -> Result<()> {
-    let pid = std::fs::read_to_string(dir.join("pid"))
-        .map_err(|e| anyhow!("Could not read the run's pid: {}", e))?;
-    let pid = pid.trim().to_string();
     #[cfg(windows)]
     {
-        windows::cancel(dir, &pid)
+        windows::cancel(dir)
     }
     #[cfg(not(windows))]
     {
+        let pid = std::fs::read_to_string(dir.join("pid"))
+            .map_err(|e| anyhow!("Could not read the run's pid: {}", e))?;
+        let pid = pid.trim().to_string();
+        if !run_alive(dir, &pid) {
+            return Ok(());
+        }
         terminate_group(&pid)
     }
 }
@@ -242,8 +273,10 @@ pub fn cancel_job(dir: &Path) -> Result<()> {
 #[cfg(windows)]
 fn terminate_tree(pid: &str) -> Result<()> {
     // `/T` fails if any descendant already exited, so success is read from the leader's liveness.
-    let _ = std::process::Command::new("taskkill")
+    use std::os::windows::process::CommandExt;
+    let _ = crate::process::command("taskkill")
         .args(["/PID", pid, "/T", "/F"])
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -258,7 +291,7 @@ fn terminate_tree(pid: &str) -> Result<()> {
 
 #[cfg(not(windows))]
 fn terminate_group(pid: &str) -> Result<()> {
-    let group = std::process::Command::new("kill")
+    let group = crate::process::command("kill")
         .args(["-TERM", "--", &format!("-{pid}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -266,7 +299,7 @@ fn terminate_group(pid: &str) -> Result<()> {
         .map(|s| s.success())
         .unwrap_or(false);
     if !group {
-        let process = std::process::Command::new("kill")
+        let process = crate::process::command("kill")
             .args(["-TERM", pid])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -290,9 +323,12 @@ pub struct LocalHardware {
     pub hostname: String,
     pub os: &'static str,
     pub arch: &'static str,
-    /// CPU brand string on macOS (e.g. "Apple M2 Pro"); NVIDIA-less Linux
-    /// boxes just show cores/RAM.
+    /// The CPU's brand string, e.g. "Apple M2 Pro".
     pub chip: Option<String>,
+    /// The OS and its version, e.g. "macOS 15.2" or "Ubuntu 24.04.1 LTS".
+    pub os_name: Option<String>,
+    /// The computer's model, e.g. "MacBook Pro".
+    pub model: Option<String>,
     pub cpu_count: usize,
     pub mem_bytes: Option<u64>,
     pub gpus: Vec<Gpu>,
@@ -310,7 +346,7 @@ pub struct Gpu {
 /// Blocking (subprocesses); call via `spawn_blocking` from async handlers.
 pub fn hardware_info() -> LocalHardware {
     let cmd = |name: &str, args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new(name).args(args).output().ok()?;
+        let out = crate::process::command(name).args(args).output().ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -336,11 +372,9 @@ pub fn hardware_info() -> LocalHardware {
         hostname: cmd("hostname", &[]).unwrap_or_else(|| "unknown".to_string()),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        chip: if cfg!(target_os = "macos") {
-            cmd("sysctl", &["-n", "machdep.cpu.brand_string"])
-        } else {
-            None
-        },
+        chip: chip(&cmd),
+        os_name: os_name(&cmd),
+        model: model(&cmd),
         cpu_count: std::thread::available_parallelism().map_or(0, |n| n.get()),
         mem_bytes,
         gpus: cmd(
@@ -353,6 +387,99 @@ pub fn hardware_info() -> LocalHardware {
         .map(|out| parse_nvidia_smi_csv(&out))
         .unwrap_or_default(),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn chip(cmd: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    cmd("sysctl", &["-n", "machdep.cpu.brand_string"])
+}
+
+#[cfg(target_os = "macos")]
+fn os_name(cmd: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    cmd("sw_vers", &["-productVersion"]).map(|version| format!("macOS {version}"))
+}
+
+/// Apple silicon names itself, as `"product-name" = <"MacBook Pro (14-inch, Nov 2024)">`;
+/// the size and year are left off.
+#[cfg(target_os = "macos")]
+fn model(cmd: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    let out = cmd(
+        "ioreg",
+        &["-rd1", "-c", "IOPlatformDevice", "-k", "product-name"],
+    )?;
+    let name = out
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("\"product-name\" = <\""))?
+        .trim_end_matches("\">");
+    let name = name.split_once(" (").map_or(name, |(name, _)| name);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn chip(_: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    cpuinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("model name")?.split_once(':'))
+        .map(|(_, name)| name.trim().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn os_name(_: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    let release = std::fs::read_to_string("/etc/os-release").ok()?;
+    release
+        .lines()
+        .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+        .map(|name| name.trim_matches('"').to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn model(_: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(windows)]
+fn chip(_: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    windows_machine_string(
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "ProcessorNameString",
+    )
+}
+
+/// Windows 11 still names itself "Windows 10" in ProductName; its builds start at 22000.
+#[cfg(windows)]
+fn os_name(_: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let product = windows_machine_string(KEY, "ProductName")?;
+    let build: u32 = windows_machine_string(KEY, "CurrentBuild")
+        .and_then(|build| build.parse().ok())
+        .unwrap_or(0);
+    let product = if build >= 22000 {
+        product.replacen("Windows 10", "Windows 11", 1)
+    } else {
+        product
+    };
+    Some(match windows_machine_string(KEY, "DisplayVersion") {
+        Some(version) => format!("{product} {version}"),
+        None => product,
+    })
+}
+
+#[cfg(windows)]
+fn model(_: &dyn Fn(&str, &[&str]) -> Option<String>) -> Option<String> {
+    windows_machine_string(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName")
+}
+
+#[cfg(windows)]
+fn windows_machine_string(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+
+    crate::local::shell_env::registry_string(HKEY_LOCAL_MACHINE, key, value)
+        .map(|value| value.to_string_lossy().trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`:
@@ -375,9 +502,73 @@ fn parse_nvidia_smi_csv(out: &str) -> Vec<Gpu> {
         .collect()
 }
 
+/// Writes `dir/pid` for a group whose leader has exited; the caller owns and must reap the survivor.
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_lingering_group(dir: &Path) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut leader = crate::process::command("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let survivor = crate::process::command("sleep")
+        .arg("30")
+        .process_group(i32::try_from(leader.id()).unwrap())
+        .spawn()
+        .unwrap();
+    leader.kill().unwrap();
+    leader.wait().unwrap();
+    std::fs::write(dir.join("pid"), leader.id().to_string()).unwrap();
+    survivor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_stays_alive_while_a_survivor_outlives_the_leader() {
+        let dir = std::env::temp_dir().join(format!("orx-group-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!process_group_alive(&dir));
+        let mut survivor = spawn_lingering_group(&dir);
+        assert!(process_group_alive(&dir));
+        std::fs::write(dir.join("exit_code"), "143").unwrap();
+        assert!(orphaned_job_is_running(&dir).unwrap());
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("exit_code"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * LINGERING_GROUP_WINDOW)
+            .unwrap();
+        assert!(!orphaned_job_is_running(&dir).unwrap());
+        survivor.kill().unwrap();
+        survivor.wait().unwrap();
+        assert!(!process_group_alive(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphaned_job_probe_distinguishes_an_abandoned_launch_from_a_missing_pid() {
+        let dir = std::env::temp_dir().join(format!("orx orphan probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("run.sh");
+        std::fs::write(&script, "read -r value\n").unwrap();
+        assert!(!orphaned_job_is_running(&dir).unwrap());
+        let mut child = crate::process::command(crate::local::bash::program())
+            .arg(script.canonicalize().unwrap())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let running = orphaned_job_is_running(&dir).unwrap();
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(running);
+        assert!(!orphaned_job_is_running(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn nvidia_smi_csv_two_gpus() {
@@ -398,102 +589,21 @@ mod tests {
         assert_eq!(odd[0].mem_mib, None);
     }
 
-    fn wait_terminal(dir: &Path) -> JobState {
-        let mut state = inspect_job(dir);
-        for _ in 0..100 {
-            if state.stage != "RUNNING" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            state = inspect_job(dir);
-        }
-        state
-    }
-
+    #[cfg(not(windows))]
     #[test]
-    fn local_job_lifecycle() {
-        // The only test that touches ORX_DATA_DIR, so the global env is safe.
-        let base = std::env::temp_dir().join(format!("orx-localbox-test-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("ORX_DATA_DIR", &base);
-
-        let dir = run_job(&LocalJobSpec {
-            run_id: "lifecycle".into(),
-            script: "[ -n \"$TINKER_API_KEY\" ] && echo hello-$ORX_TEST_VAR".into(),
-            env: HashMap::from([("ORX_TEST_VAR".to_string(), "42".to_string())]),
-            secret_env: HashMap::from([("TINKER_API_KEY".to_string(), "s3cr3t-value".to_string())]),
-        })
-        .unwrap();
-        let state = wait_terminal(&dir);
-        assert_eq!(state.stage, "COMPLETED", "message: {:?}", state.message);
-        // Python is defaulted to unbuffered so tailed-`log` output streams live.
-        let run_sh = std::fs::read_to_string(dir.join("run.sh")).unwrap();
-        assert!(run_sh.contains("export PYTHONUNBUFFERED='1'\n"));
-        assert!(!run_sh.contains("s3cr3t-value"));
-
-        let mut lines = Vec::new();
-        let seen = stream_logs(&dir, 0, &mut |l| lines.push(l.to_string())).unwrap();
-        assert_eq!(seen, 1);
-        assert_eq!(lines, ["hello-42"]);
-        // Re-poll past the consumed lines: nothing new.
-        assert_eq!(stream_logs(&dir, seen, &mut |_| ()).unwrap(), seen);
-        #[cfg(windows)]
-        {
-            cancel_job(&dir).unwrap();
-            assert_eq!(inspect_job(&dir).stage, "COMPLETED");
-        }
-
-        let failed = run_job(&LocalJobSpec {
-            run_id: "failing".into(),
-            script: "exit 3".into(),
-            env: HashMap::new(),
-            secret_env: HashMap::new(),
-        })
-        .unwrap();
-        let state = wait_terminal(&failed);
-        assert_eq!(state.stage, "ERROR");
-        assert_eq!(state.message.as_deref(), Some("exited with code 3"));
-
-        let cancelled = run_job(&LocalJobSpec {
-            run_id: "cancelled".into(),
-            script: "sleep 60".into(),
-            env: HashMap::new(),
-            secret_env: HashMap::new(),
-        })
-        .unwrap();
-        assert_eq!(inspect_job(&cancelled).stage, "RUNNING");
-        #[cfg(windows)]
-        drop(windows::open_job(&cancelled).expect("the launcher must retain the job name"));
-        cancel_job(&cancelled).unwrap();
-        let state = wait_terminal(&cancelled);
-        // TERM leaves either a dead pid with no exit_code, or a non-zero
-        // exit_code if run.sh got to write one — ERROR either way.
-        assert_eq!(state.stage, "ERROR");
-
-        let descendants = run_job(&LocalJobSpec {
-            run_id: "descendants".into(),
-            script: "(for i in {1..100}; do echo tick >> heartbeat; sleep 0.1; done) & wait".into(),
-            env: HashMap::new(),
-            secret_env: HashMap::new(),
-        })
-        .unwrap();
-        for _ in 0..100 {
-            if descendants.join("heartbeat").exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let started = descendants.join("heartbeat").exists();
-        cancel_job(&descendants).unwrap();
-        assert!(started, "the descendant did not start");
-        assert_eq!(wait_terminal(&descendants).stage, "ERROR");
-        let heartbeat = std::fs::read(descendants.join("heartbeat")).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(
-            std::fs::read(descendants.join("heartbeat")).unwrap(),
-            heartbeat
-        );
-
-        std::env::remove_var("ORX_DATA_DIR");
-        let _ = std::fs::remove_dir_all(&base);
+    fn run_alive_without_ps_probes_the_pid() {
+        let dir = std::env::temp_dir();
+        let unrunnable_ps = "/nonexistent/orx-test-ps";
+        let mut child = crate::process::command("sleep").arg("60").spawn().unwrap();
+        let pid = child.id().to_string();
+        let alive = run_alive_via(unrunnable_ps, &dir, &pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(alive, "a live run must not read as dead when ps cannot run");
+        assert!(!run_alive_via(unrunnable_ps, &dir, &pid));
+        assert!(!run_alive_via(unrunnable_ps, &dir, ""));
+        assert!(!run_alive_via(unrunnable_ps, &dir, "0"));
+        // pid 1 always exists: 0 as root, EPERM otherwise.
+        assert!(run_alive_via(unrunnable_ps, &dir, "1"));
     }
 }

@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use base64::Engine as _;
 
@@ -478,7 +478,7 @@ const CREDENTIAL_HELPER: &str = "!f() { host=; while IFS='=' read key value; do 
 /// argv, never the clone's config — and only the variable's *name* appears in
 /// the configuration git carries into `git-remote-https`.
 fn git(dir: Option<&Path>, auth: Option<Auth>, args: &[&str]) -> Result<Output> {
-    let mut command = Command::new("git");
+    let mut command = super::git::git_command();
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
@@ -1173,8 +1173,8 @@ fn main_document_note(remote_files: &BTreeSet<String>, main: &str) -> Option<Str
 pub fn upload_form_html(payload: &Payload) -> Result<String> {
     if payload.total_bytes() > MAX_UPLOAD_BYTES {
         return Err(anyhow!(
-            "This paper and its figures are larger than {} MB, which is more than an Overleaf upload can carry. Link an Overleaf project and push over Git instead.",
-            MAX_UPLOAD_BYTES / (1024 * 1024)
+            "This paper and its figures are larger than {}, which is more than an Overleaf upload can carry. Link an Overleaf project and push over Git instead.",
+            crate::store::human_bytes(MAX_UPLOAD_BYTES)
         ));
     }
     let engine = payload
@@ -1631,20 +1631,11 @@ mod tests {
         fake.edit_on_overleaf("paper.tex", b"co-author's paragraph");
         std::fs::write(fake.paper.join("figs/loss.png"), b"regenerated").unwrap();
         // A remote that refuses the push, reached after the pull was planned.
-        std::fs::write(
-            fake.root.join("origin.git/hooks/pre-receive"),
-            "#!/bin/sh\nexit 1\n",
-        )
-        .unwrap();
+        let hook = fake.root.join("origin.git/hooks/pre-receive");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                fake.root.join("origin.git/hooks/pre-receive"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
-        }
+        orx_test_support::write_executable(hook, "#!/bin/sh\nexit 1\n", 0o755).unwrap();
+        #[cfg(windows)]
+        std::fs::write(hook, "#!/bin/sh\nexit 1\n").unwrap();
 
         let payload = collect(&fake.paper.join("paper.tex")).unwrap();
         let failed = sync_with(
@@ -1668,7 +1659,7 @@ mod tests {
     #[test]
     fn hands_the_token_only_to_the_host_the_project_was_linked_with() {
         let filled = |asked_for: &str| {
-            let mut command = Command::new("git");
+            let mut command = crate::process::command("git");
             command
                 .env(HOST_ENV, "git.overleaf.com")
                 .env(TOKEN_ENV, "olp_secret")

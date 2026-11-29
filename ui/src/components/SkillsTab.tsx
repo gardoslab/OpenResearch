@@ -1,22 +1,15 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useWorkspace } from "../workspace";
+import { type DialogContentProps } from "../dialog";
+import { useQuery } from "@tanstack/react-query";
 
-import { listUserSkillsQuery, listLatexTemplatesQuery } from "../queries/settings";
 import { m } from "../paraglide/messages.js";
-import { ltr } from "../i18n";
-import { RefreshCw, Trash2, Upload } from "lucide-react";
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import {
-  deleteLatexTemplate,
-  deleteUserSkill,
-  fmtBytes,
-  fmtNumber,
-  timeAgo,
-  uploadLatexTemplate,
-  uploadUserSkill,
-  type LatexTemplate,
-  type UserSkill,
-} from "../api";
-import { Badge, Button, IconButton, Spinner } from "./ui";
+import { mutDeleteLatexTemplate, mutDeleteUserSkill, mutUpdateUserSkill, mutUploadLatexTemplate, mutUploadUserSkill } from "../queries/settings";
+import { fmtBytes, ltr } from "../i18n";
+import { Pencil, RefreshCw, Trash2, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { FileChangedError, fmtNumber, timeAgo, type LatexTemplate, type UserSkill, type SkillDiscovery } from "../api";
+import { Badge, Button, DialogContent, DialogTitle, IconButton, Spinner, Textarea, showAlert } from "./ui";
+import { copyToClipboard } from "../clipboard";
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
@@ -70,8 +63,8 @@ function DropZone({
         busy ? "cursor-default" : "cursor-pointer"
         } ${
         dragging
-          ? "border-primary bg-surface text-text"
-          : "border-border-variant bg-surface [&:hover]:border-primary"
+          ? "border-text bg-surface text-text"
+          : "border-border-variant bg-surface [&:hover]:border-border-hover-strong"
         }`}
       onDragOver={(e) => {
         e.preventDefault();
@@ -135,17 +128,115 @@ function RowMeta({ bytes, updatedAt }: { bytes: number; updatedAt: number }) {
   );
 }
 
-/** Uploaded and discovered skills can both be removed from ORX. */
+function EditSkillDialog({
+  name,
+  content,
+  beforeCancel,
+  cancel,
+  confirm,
+  isDisabled: pending,
+  isPending,
+  errorMessage: error,
+}: DialogContentProps<string> & {
+  name: string;
+  content: string;
+  beforeCancel: { current: () => Promise<void> };
+}) {
+  const { showConfirmDialog } = useWorkspace().dialogs;
+
+  const [value, setValue] = useState(content);
+  const editorId = useId();
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = value !== content;
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  beforeCancel.current = () => {
+    if (pendingRef.current) return Promise.reject();
+    if (!dirtyRef.current) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      showConfirmDialog({
+        title: m.skills_edit_skill(),
+        description: m.skills_edit_discard_changes(),
+        destructive: true,
+        onConfirm: resolve,
+        onCancel: reject,
+      });
+    });
+  };
+
+  return (
+    <DialogContent
+      initialFocus={editorRef}
+      className="w-[52rem] max-h-[calc(100vh-2.5rem)] overflow-y-auto text-text"
+      render={<form onSubmit={(event) => {
+        event.preventDefault();
+        if (value.trim() && !pending) confirm(value);
+      }} />}
+    >
+      <div className="mb-1 flex items-center justify-between gap-3">
+        <DialogTitle>{m.skills_edit_skill()}</DialogTitle>
+        <IconButton type="button" aria-label={m.tour_close()} onClick={cancel} disabled={pending}>
+          <X size={16} />
+        </IconButton>
+      </div>
+      <p className="mt-0 mx-0 mb-3 text-sm text-subtext">
+        {m.skills_edit_skill_description({ name: ltr(name) })}
+      </p>
+      <label htmlFor={editorId} className="sr-only">{m.skills_edit_skill_label({ name: ltr(name) })}</label>
+      <Textarea
+        id={editorId}
+        ref={editorRef}
+        value={value}
+        disabled={pending}
+        spellCheck={false}
+        onChange={(event) => setValue(event.target.value)}
+        className="min-h-96 resize-y font-mono text-sm leading-relaxed"
+      />
+      {error && <p role="alert" className="mt-3 mb-0 text-sm text-accent-red">{error}</p>}
+      <div className="mt-4 flex justify-end gap-2">
+        <Button type="button" variant="ghost" onClick={cancel} disabled={pending}>{m.common_cancel()}</Button>
+        <Button type="submit" variant="primary" disabled={pending || !value.trim()}>
+          {isPending && <Spinner />}
+          {m.common_save()}
+        </Button>
+      </div>
+    </DialogContent>
+  );
+}
+
+/** Uploaded skills can be edited or removed; discovered skills can be removed. */
 function SkillRow({
   skill,
-  onError,
 }: {
   skill: UserSkill;
-  onError: (message: string) => void;
 }) {
-  const deleteUserSkillMutation = useMutation({ mutationFn: deleteUserSkill });
+  const workspace = useWorkspace();
+  const { showCustomDialog, showConfirmDialog } = workspace.dialogs;
+  const { getUserSkillContent } = workspace.api;
 
-  const busy = deleteUserSkillMutation.isPending;
+  const [loading, setLoading] = useState(false);
+
+  const edit = useCallback(async () => {
+    setLoading(true);
+    try {
+      const content = await getUserSkillContent(skill.name);
+      const beforeCancel = { current: () => Promise.resolve() };
+      showCustomDialog({
+        component: EditSkillDialog,
+        props: { name: skill.name, content, beforeCancel },
+        onCancel: async () => { await beforeCancel.current(); },
+        onConfirm: async (next) => {
+          await mutUpdateUserSkill.runAsHeadlessPromise(workspace, skill.name, next, {});
+        },
+      });
+    } catch (e) {
+      showAlert(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [skill.name]);
+
   return (
     <div className="flex items-center gap-2 py-1 border-t border-t-border first:border-t-0">
       <div className="flex-1 min-w-0 flex items-center gap-2">
@@ -153,21 +244,36 @@ function SkillRow({
         {skill.origin && <Badge size="small">{skill.origin}</Badge>}
       </div>
       <RowMeta bytes={skill.bytes} updatedAt={skill.updatedAt} />
+      {!skill.origin && (
+        <IconButton
+          size="small"
+          data-tip={m.skills_edit_skill()}
+          data-tip-align="end"
+          aria-label={m.skills_edit_skill_label({ name: ltr(skill.name) })}
+          disabled={loading}
+          onClick={() => void edit()}
+        >
+          <Pencil size={14} />
+        </IconButton>
+      )}
       <IconButton
         size="small"
         data-tip={skill.origin ? m.skills_remove_imported() : m.skills_tab_delete_skill()}
         data-tip-align="end"
         aria-label={skill.origin ? m.skills_remove_imported_label({ name: ltr(skill.name) }) : m.skills_delete_skill_label({ name: ltr(skill.name) })}
-        disabled={busy}
+        disabled={loading}
         onClick={() => {
-          if (!window.confirm(skill.origin ? m.skills_remove_imported_confirm({ name: ltr(skill.name) }) : m.skills_delete_skill_confirm({ name: ltr(skill.name) }))) return;
-          deleteUserSkillMutation.mutateAsync(skill.name)
-            .catch((e) => {
-              onError(e instanceof Error ? e.message : String(e));
-            });
+          showConfirmDialog({
+            title: skill.origin ? m.skills_remove_imported() : m.skills_tab_delete_skill(),
+            description: skill.origin ? m.skills_remove_imported_confirm({ name: ltr(skill.name) }) : m.skills_delete_skill_confirm({ name: ltr(skill.name) }),
+            destructive: true,
+            confirmLabel: skill.origin ? m.chat_panel_remove() : m.chat_panel_delete(),
+            onConfirm: () => mutDeleteUserSkill.run(workspace, skill.name),
+            onCancel: "close",
+          });
         }}
       >
-        <Trash2 size={13} />
+        <Trash2 size={14} />
       </IconButton>
     </div>
   );
@@ -175,14 +281,12 @@ function SkillRow({
 
 function LatexTemplateRow({
   template,
-  onError,
 }: {
   template: LatexTemplate;
-  onError: (message: string) => void;
 }) {
-  const deleteLatexTemplateMutation = useMutation({ mutationFn: deleteLatexTemplate });
+  const workspace = useWorkspace();
+  const { showConfirmDialog } = workspace.dialogs;
 
-  const busy = deleteLatexTemplateMutation.isPending;
   const support = template.supportFiles.length;
   return (
     <div className={SKILL_ROW_CLASS_NAME}>
@@ -201,28 +305,45 @@ function LatexTemplateRow({
         data-tip={m.skills_tab_delete_template()}
         data-tip-align="end"
         aria-label={m.skills_delete_template_label({ name: ltr(template.name) })}
-        disabled={busy}
         onClick={() => {
-          if (!window.confirm(m.skills_delete_template_confirm({ name: ltr(template.name) }))) return;
-          deleteLatexTemplateMutation.mutateAsync(template.name)
-            .catch((e) => {
-              onError(e instanceof Error ? e.message : String(e));
-            });
+          showConfirmDialog({
+            title: m.skills_tab_delete_template(),
+            description: m.skills_delete_template_confirm({ name: ltr(template.name) }),
+            destructive: true,
+            confirmLabel: m.chat_panel_delete(),
+            onConfirm: () => mutDeleteLatexTemplate.run(workspace, template.name),
+            onCancel: "close",
+          });
         }}
       >
-        <Trash2 size={13} />
+        <Trash2 size={14} />
       </IconButton>
     </div>
   );
 }
 
+function SkillDetectionDetails({ reports }: { reports: SkillDiscovery[] }) {
+  const text = reports.map((report) => [
+    `${report.agent}${report.origin === report.agent ? "" : ` (${report.origin})`} · ${report.path}`,
+    `${report.status} · ${m.skills_detection_accepted({ count: fmtNumber(report.accepted) })}`,
+    ...report.skipped.map((skip) => `  ${skip.path}: ${skip.reason}`),
+  ].join("\n")).join("\n\n");
+
+  return <details className="mt-3 border-t border-border pt-3">
+    <summary className="w-fit cursor-pointer rounded-sm text-sm text-subtext focus-visible:outline-2 focus-visible:outline-focus">{m.skills_detection_details()}</summary>
+    <Button className="my-2" size="small" onClick={() => void copyToClipboard(text)}>{m.skills_detection_copy()}</Button>
+    <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-sm text-text" tabIndex={0}>{text}</pre>
+  </details>;
+}
+
 /** Everything the agent can invoke with `/name`: skills uploaded here, and the
  * ones already installed in the user's coding agents, mirrored automatically. */
 function SkillsCard() {
-  const uploadUserSkillMutation = useMutation({ mutationFn: uploadUserSkill });
+  const workspace = useWorkspace();
+  const { listUserSkillsQuery } = workspace.queries;
 
   const skillsQuery = useQuery(listUserSkillsQuery());
-  const skills = skillsQuery.data;
+  const skills = skillsQuery.data?.skills;
   const listRef = useRef<HTMLDivElement>(null);
   const [hasMoreAbove, setHasMoreAbove] = useState(false);
   const [hasMoreBelow, setHasMoreBelow] = useState(false);
@@ -256,16 +377,16 @@ function SkillsCard() {
         return;
       }
       if (file.size > MAX_UPLOAD_BYTES) {
-        setError(m.skills_file_too_large());
+        setError(m.skills_file_too_large({ size: fmtBytes(MAX_UPLOAD_BYTES) }));
         return;
       }
       busyRef.current = true;
       setBusy(true);
       try {
-        await uploadUserSkillMutation.mutateAsync({
+        await mutUploadUserSkill.runAsHeadlessPromise(workspace, {
           filename: file.name,
           contentBase64: await fileToBase64(file),
-        });
+        }, {});
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -319,7 +440,7 @@ function SkillsCard() {
         <div className="relative mt-1">
           <div ref={listRef} onScroll={updateScrollFade} className="flex flex-col max-h-120 overflow-y-auto overscroll-contain">
             {skills.map((s) => (
-              <SkillRow key={s.name} skill={s} onError={setError} />
+              <SkillRow key={s.name} skill={s} />
             ))}
           </div>
           {hasMoreAbove && (
@@ -330,6 +451,7 @@ function SkillsCard() {
           )}
         </div>
       )}
+      {skillsQuery.data?.discovery && <SkillDetectionDetails reports={skillsQuery.data.discovery} />}
     </section>
   );
 }
@@ -337,7 +459,8 @@ function SkillsCard() {
 /** LaTeX templates the `orx-paper` skill follows instead of its built-in
  * preamble — a conference class, a lab style. */
 function LatexTemplatesCard() {
-  const uploadLatexTemplateMutation = useMutation({ mutationFn: uploadLatexTemplate });
+  const workspace = useWorkspace();
+  const { listLatexTemplatesQuery } = workspace.queries;
 
   const templatesQuery = useQuery(listLatexTemplatesQuery());
   const templates = templatesQuery.data;
@@ -356,16 +479,16 @@ function LatexTemplatesCard() {
         return;
       }
       if (file.size > MAX_UPLOAD_BYTES) {
-        setError(m.skills_file_too_large());
+        setError(m.skills_file_too_large({ size: fmtBytes(MAX_UPLOAD_BYTES) }));
         return;
       }
       busyRef.current = true;
       setBusy(true);
       try {
-        await uploadLatexTemplateMutation.mutateAsync({
+        await mutUploadLatexTemplate.runAsHeadlessPromise(workspace, {
           filename: file.name,
           contentBase64: await fileToBase64(file),
-        });
+        }, {});
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -408,7 +531,7 @@ function LatexTemplatesCard() {
       ) : (
         <div className="flex flex-col mt-1">
           {templates.map((t) => (
-            <LatexTemplateRow key={t.name} template={t} onError={setError} />
+            <LatexTemplateRow key={t.name} template={t} />
           ))}
         </div>
       )}
@@ -416,20 +539,92 @@ function LatexTemplatesCard() {
   );
 }
 
-/** Middle-pane Customize tab — what the agent brings to every session: the
- * skills it can invoke (uploaded here or mirrored from the user's coding
- * agents) and the LaTeX templates it writes papers into. Everything applies to
- * every project. */
-export function SkillsTab() {
-  return (
-    <div className="settings-view max-w-readable my-0 mx-auto pt-6 px-8 pb-15 [&_h1]:mt-0 [&_h1]:mx-0 [&_h1]:mb-1.5 [&_h1]:text-3xl">
-      <h1>{m.skills_tab_customize()}</h1>
-      <p className="mt-0 mx-0 mb-5 text-base leading-relaxed text-text">
-        {m.skills_overview_description()}
-      </p>
+/** The instructions every agent follows in every project. A draft survives the file changing underneath it. */
+function InstructionsCard() {
+  const workspace = useWorkspace();
+  const query = useQuery(workspace.queries.getInstructionsQuery());
+  const saved = query.data;
+  const [draft, setDraft] = useState(() => workspace.instructionsDraft.current);
+  useEffect(() => { workspace.instructionsDraft.current = draft; }, [workspace, draft]);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const headingId = useId();
+  const edited = draft && saved && draft.content !== saved.content ? draft : null;
+  const conflict = !!edited && edited.base !== saved?.version;
 
-      <SkillsCard />
-      <LatexTemplatesCard />
-    </div>
+  const save = async () => {
+    if (!edited || conflict || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await workspace.api.saveInstructions(edited.content, edited.base);
+      workspace.setScopedQueryData(workspace.queries.getInstructionsQuery().queryKey, () => next);
+      // Cleared here too, since the editor may have unmounted; newer edits made since are kept.
+      if (workspace.instructionsDraft.current === edited) workspace.instructionsDraft.current = null;
+      setDraft((current) => (current === edited ? null : current));
+    } catch (e) {
+      if (e instanceof FileChangedError) {
+        const reloaded = await query.refetch();
+        if (reloaded.error) setError(m.common_failed_to_load({ error: reloaded.error.message }));
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className={CARD_CLASS_NAME} aria-labelledby={headingId}>
+      <h3 id={headingId}>{m.instructions_title()}</h3>
+      <p className={CARD_SUB_CLASS_NAME}>{m.instructions_description()}</p>
+      {!saved ? (
+        query.error ? (
+          <div role="alert" className="text-base text-accent-red">{m.common_failed_to_load({ error: query.error.message })}</div>
+        ) : (
+          <div className="flex items-center gap-2 text-sm text-subtext"><Spinner /> {m.common_loading()}</div>
+        )
+      ) : (
+        <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
+          <Textarea
+            aria-labelledby={headingId}
+            value={draft?.content ?? saved.content}
+            placeholder={m.instructions_placeholder()}
+            spellCheck={false}
+            disabled={saving}
+            onChange={(event) => {
+              const content = event.target.value;
+              setDraft((current) => ({ content, base: current?.base ?? saved.version }));
+            }}
+            className="min-h-40 resize-y font-mono text-sm leading-relaxed"
+          />
+          {conflict && (
+            <div role="alert" className="mt-3 rounded-md border border-border bg-surface p-3">
+              <p className="m-0 text-sm text-text">{m.instructions_changed()}</p>
+              <pre tabIndex={0} className="my-2 max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-sm text-subtext">{saved.content}</pre>
+              <div className="flex justify-end gap-2">
+                <Button type="button" size="small" variant="ghost" onClick={() => setDraft(null)}>{m.instructions_use_saved()}</Button>
+                <Button type="button" size="small" onClick={() => setDraft({ content: edited.content, base: saved.version })}>{m.instructions_keep_mine()}</Button>
+              </div>
+            </div>
+          )}
+          {error && <div role="alert" className="mt-2.5 text-base text-accent-red whitespace-pre-wrap">{error}</div>}
+          <div className="mt-3 flex items-center gap-3">
+            <p dir="auto" className="m-0 me-auto min-w-0 break-all text-xs text-subtext">{m.instructions_saved_in({ path: ltr(saved.path) })}</p>
+            <Button type="submit" variant="primary" disabled={!edited || conflict || saving}>
+              {saving && <Spinner />}
+              {m.common_save()}
+            </Button>
+          </div>
+        </form>
+      )}
+    </section>
   );
+}
+
+/** What the agent brings to every session: the skills it can invoke (uploaded
+ * here or mirrored from the user's coding agents) and the LaTeX templates it
+ * writes papers into. Everything applies to every project. */
+export function SkillsTab() {
+  return <><InstructionsCard /><SkillsCard /><LatexTemplatesCard /></>;
 }

@@ -1,36 +1,32 @@
 //! OpenCode harness.
 //!
 //! Chat: talks to a lazily spawned `opencode serve` child (the `AgentHost` the
-//! up server shares). serve is opencode's first-party embedding surface; HTTP
-//! on loopback is just this adapter's transport, never exposed to the browser.
-//! A turn = subscribe to the global `/event` SSE stream, POST the message
-//! (which resolves when the turn ends), and translate this session's part
-//! events into wire parts as they stream.
+//! up server shares), OpenCode 2 only. HTTP on loopback is just this adapter's
+//! transport, never exposed to the browser; `opencode_v2.rs` owns the turn and
+//! its event stream.
 //!
 //! Interactive prompts: unlike Claude (which ends its turn and resumes with a
-//! new message), opencode approves *inline*. Its serve stream emits
-//! `permission.asked` / `question.asked` while the `session.prompt` POST is
-//! still open — the turn is paused, not finished. We surface those as
-//! `permission` / `question` cards and reply over the live session
-//! (`resume_from_prompt` → [`ResumeAction::Handled`]), which unblocks the same
-//! POST. Auto-approve resolves native `ask` requests without a card; Default
-//! surfaces them. Questions always need a human, so they always surface.
+//! new message), opencode approves *inline*. The server holds a permission or
+//! question request while the prompt is still open — the turn is paused, not
+//! finished. We surface those as `permission` / `question` cards and reply over
+//! the live session (`resume_from_prompt` → [`ResumeAction::Handled`]). Full
+//! access resolves native `ask` requests without a card; Manual surfaces them;
+//! Auto has orx's reviewer resolve them or surfaces them. Questions always need
+//! a human, so they always surface.
+//!
+//! Restarts: the server is kept, so a turn outlives `orx up`. A resumed turn resubscribes to the
+//! event stream and goes on from the server's export and pending requests, without prompting
+//! again.
 //!
 //! Detection: opencode's `auth.json` is `{provider: {type}}`; the signed-in
-//! providers are its account line, and `opencode models --verbose` is the model
-//! list plus each model's reasoning `variants` (plain `opencode models` is the
-//! fallback for a CLI too old for `--verbose`).
+//! providers are its account line, and the served API supplies the model list
+//! and each model's reasoning `variants`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// A key probe is one short reply; a cold CLI start is most of it.
-const KEY_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde_json::{json, Value};
 
 use super::detect::{read_json, BinProbe, HarnessAuthState, HarnessInfo, ModelInfo};
@@ -38,8 +34,8 @@ use super::options::{
     HarnessOptions, OptionChoice, PermissionMode, PlanActivation, REASONING_DEFAULT_ID,
 };
 use super::{
-    CompactCtx, CompactOutcome, Harness, OneShot, ResumeAction, TurnFailure, TurnOutcome,
-    TurnResult, ORX_MAX_ATTEMPTS,
+    Adoption, CompactCtx, CompactOutcome, Harness, OneShot, OneShotReply, ResumeAction,
+    TurnFailure, TurnOutcome, TurnResult,
 };
 use crate::error::{anyhow, Result};
 use crate::local::chat::{
@@ -48,10 +44,7 @@ use crate::local::chat::{
 };
 use crate::local::local_models::is_loopback_url;
 use crate::local::native_store::{self, NativeStore};
-use crate::local::opencode::{find_opencode, ResolvedBinary, SummarizeOutcome};
-
-const OPENCODE_REINSTALL: &str =
-    "Reinstall opencode (curl -fsSL https://opencode.ai/install | bash)";
+use crate::local::opencode::find_opencode;
 
 #[path = "opencode_v2.rs"]
 mod v2;
@@ -59,163 +52,41 @@ mod v2;
 pub struct OpenCode;
 
 impl OpenCode {
-    /// `snapshot` skips every catalog probe — `models`/`debug config` children,
-    /// the V2 server bring-up, local-server and dead-key checks — and answers
-    /// install/auth only; readiness is deferred entirely and the entry is
-    /// marked `catalog_pending` until a full pass replaces it. The one
-    /// non-free check kept is the isolated DB lease preflight (file I/O, no
-    /// child process), which surfaces `needs_config_repair` early.
+    /// `snapshot` skips every catalog probe and the server bring-up and answers
+    /// install/auth only; readiness is deferred entirely and the entry is marked
+    /// `catalog_pending` until a full pass replaces it. A full pass resolves
+    /// OpenCode 2 and hands over to [`v2::detect`]; what is left here is an
+    /// OpenCode that is missing or does not run.
     async fn detect_at(&self, snapshot: bool) -> Option<HarnessInfo> {
         let mut info = HarnessInfo::new(self.id(), self.name());
-        let mut models = Vec::new();
-        let mut public_models = HashSet::new();
         let mut config = Value::Null;
-        let bin = find_opencode().ok();
-        let mut resolved_binary = None;
-        if let Some(discovered) = &bin {
-            // The catalog children launch on the discovered binary while
-            // `resolve_binary` probes every candidate — each spawn costs
-            // seconds on Windows, and sequencing the catalog behind the
-            // version sweep made the fill their sum. A resolution landing on
-            // a different binary (a stale first candidate) re-runs the probes
-            // on the winner; a V2 verdict never needs them. The snapshot
-            // skips the spawns entirely — discovery already proves the file
-            // is there, and a V2 install's real auth only answers through
-            // the served API anyway.
-            let speculated = (!snapshot).then(|| {
-                super::detect::spawn_timed_probe(
-                    "opencode",
-                    "models",
-                    opencode_models(discovered.clone()),
-                )
-            });
-            let resolved = if snapshot {
-                None
-            } else {
-                Some(
-                    super::detect::timed_probe(
-                        "opencode",
-                        "resolve",
-                        crate::local::opencode::resolve_binary(),
-                    )
-                    .await,
-                )
-            };
-            let (bin, probe) = match resolved.as_ref() {
-                Some(Ok(binary)) => (
-                    binary.path.clone(),
-                    BinProbe::Answered(Some(binary.version.clone())),
-                ),
-                // Nothing resolved: report what discovery first named, so the
-                // UI shows a broken install rather than "not detected".
-                Some(Err(error)) => (discovered.clone(), BinProbe::Broken(error.to_string())),
-                None => (discovered.clone(), BinProbe::Unknown),
-            };
-            info.record_bin(&bin, probe);
-            // The speculation only stands when resolution picked the binary
-            // it ran against — anything else cuts the child loose
-            // (kill_on_drop reaps it) and the winner is probed below.
-            let mut spec_out = None;
-            if let Some(models_task) = speculated {
-                match resolved.as_ref() {
-                    Some(Ok(binary))
-                        if binary.protocol != crate::local::opencode::Protocol::V2
-                            && binary.path == *discovered =>
-                    {
-                        spec_out = Some(models_task.await);
-                    }
-                    other => {
-                        if std::env::var_os("ORX_DETECT_TIMING").is_some() {
-                            eprintln!(
-                                "orx detect: opencode spec miss (resolved={:?} spec={:?})",
-                                other.map(|r| r.as_ref().map(|b| b.path.clone())),
-                                discovered
-                            );
-                        }
-                        models_task.abort();
-                        // Await teardown so the aborted probe's timing row
-                        // lands in the fill's sink before the pass drains it.
-                        let _ = models_task.await;
-                    }
-                }
-            }
-            if let Some(Ok(binary)) = resolved {
-                if binary.protocol == crate::local::opencode::Protocol::V2 {
-                    return Some(v2::detect(binary, info).await);
-                }
-                resolved_binary = Some(binary);
-            }
-            if !info.install_broken {
-                let db = native_store::opencode_db(NativeStore::Isolated);
-                let preflight = tokio::task::spawn_blocking(move || {
-                    native_store::opencode_database::DatabaseLease::acquire(&db, 1).map(drop)
-                })
-                .await
-                .unwrap_or_else(|error| {
-                    Err(anyhow!("OpenCode database inspection failed: {error}"))
-                });
-                if let Err(error) = preflight {
-                    let busy = error
-                        .downcast_ref::<native_store::opencode_database::DatabaseBusy>()
-                        .is_some();
-                    info.auth_state = if busy {
-                        HarnessAuthState::Unknown
-                    } else {
-                        HarnessAuthState::Unsupported
-                    };
-                    // A database the CLI will not open is not an out-of-date
-                    // binary: upgrading a current install cannot repair it, and
-                    // orx must never delete a user's database to clear it.
-                    info.needs_config_repair = !busy;
-                    info.agent_note = Some(if busy {
-                        error.to_string()
-                    } else {
-                        format!(
-                            "{error}\nThis is an OpenCode database problem, not an out-of-date install. \
-                             Close other OpenCode processes and re-check; if it persists, move the file aside so OpenCode can recreate it."
-                        )
-                    });
-                    return Some(info);
-                }
-            }
-            // A binary that failed `--version` has no catalog to give either.
-            if let Some(binary) = resolved_binary.as_ref().filter(|_| !snapshot) {
-                (models, public_models) = match spec_out {
-                    Some(catalog) => catalog.ok().unwrap_or_default(),
-                    // Resolution picked a different binary than the
-                    // speculation ran on — rare enough to simply re-probe.
-                    None => opencode_models(binary.path.clone()).await,
-                };
-                // `debug config --pure` answers the same fields this pass
-                // consumes (provider gates, local providers, the default
-                // model) — project/plugin layers are off under `--pure` and
-                // the child runs from the home dir anyway — so the file read
-                // stands in for a multi-second spawn. It falls back to the
-                // child only for a config the strict parse cannot honor —
-                // `opencode.jsonc` or a `.json` carrying comments — which
-                // opencode accepts and a `Null` here would silently drop
-                // (configured local providers would vanish).
-                let unresolved;
-                (config, unresolved) = snapshot_config();
-                if unresolved {
-                    if let Some(text) = super::detect::timed_probe(
-                        "opencode",
-                        "config",
-                        run_models(binary.path.clone(), &["debug", "config", "--pure"]),
-                    )
-                    .await
-                    .and_then(|text| serde_json::from_str(&text).ok())
-                    {
-                        config = text;
-                    }
-                }
-            } else if snapshot {
-                // `debug config` costs a child process; the snapshot reads
-                // the config file directly.
+        if let Ok(discovered) = find_opencode() {
+            if snapshot {
+                // Discovery already proves the file is there, and the served
+                // API alone answers a real sign-in.
+                info.record_bin(&discovered, BinProbe::Unknown);
                 config = snapshot_config().0;
+            } else {
+                match super::detect::timed_probe(
+                    "opencode",
+                    "resolve",
+                    crate::local::opencode::resolve_binary(),
+                )
+                .await
+                {
+                    Ok(binary) => {
+                        info.record_bin(
+                            &binary.path,
+                            BinProbe::Answered(Some(binary.version.clone())),
+                        );
+                        return Some(v2::detect(binary, info).await);
+                    }
+                    // Report what discovery first named, so the UI shows a
+                    // broken install rather than "not detected".
+                    Err(error) => info.record_bin(&discovered, BinProbe::Broken(error.to_string())),
+                }
             }
         }
-        apply_configured_labels(&mut models, &config);
         let providers: Vec<_> = opencode_providers()
             .into_iter()
             .filter(|id| provider_enabled(&config, id))
@@ -228,9 +99,7 @@ impl OpenCode {
         // opencode also takes provider keys straight from the environment,
         // writing no auth.json — same fallback claude.rs has. Checked against
         // orx's synced env too, since that's a source the harness child gets
-        // but this process may not. Measured, not assumed: `opencode models`
-        // still lists free/bundled models when signed out, so a non-empty
-        // model list can't stand in for a credential.
+        // but this process may not.
         const PROVIDER_KEYS: &[(&str, &str)] = &[
             ("anthropic", "ANTHROPIC_API_KEY"),
             ("openai", "OPENAI_API_KEY"),
@@ -242,132 +111,31 @@ impl OpenCode {
             ("deepseek", "DEEPSEEK_API_KEY"),
         ];
         if !info.authenticated
-            && PROVIDER_KEYS.iter().any(|(id, key)| {
-                provider_enabled(&config, id) && super::detect::api_key(key).is_some()
-            })
+            && (crate::local::local_models::configures_remote()
+                || PROVIDER_KEYS.iter().any(|(id, key)| {
+                    provider_enabled(&config, id) && super::detect::api_key(key).is_some()
+                }))
         {
             info.authenticated = true;
             info.auth_method = Some("apiKey");
         }
-
-        let local = local_providers(&config);
-        // Snapshot defers the local-server liveness probes with the catalog.
-        let available = if snapshot {
-            HashSet::new()
-        } else {
-            available_local_models(&local).await
-        };
-        let is_local =
-            |model: &ModelInfo| local.iter().any(|(id, _)| model_provider(&model.id) == *id);
-        let missing_local = models
-            .iter()
-            .any(|model| is_local(model) && !available.contains(&model.id));
-        if missing_local {
-            info.agent_note = Some("Some local models are unavailable. Start the server, load the configured model, and re-check OpenCode.".to_string());
-        }
-        models.retain(|model| {
-            available.contains(&model.id)
-                || (info.authenticated && !is_local(model))
-                || (public_models.contains(&model.id)
-                    && provider_enabled(&config, "opencode")
-                    && !is_local(model))
-        });
-        // Onboarding and the composer seed their selection from the first model.
-        let default = config.get("model").and_then(Value::as_str);
-        models.sort_by_key(|model| {
-            (
-                Some(model.id.as_str()) != default,
-                !model.id.starts_with("orx-local-"),
-            )
-        });
-        if !info.authenticated && !local.is_empty() {
+        info.configured_model = config
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if !info.authenticated && !local_providers(&config).is_empty() {
             info.auth_method = Some("local");
         }
-        if !snapshot {
-            // Readiness needs the catalog — `models` proves a credential
-            // resolves to something runnable. The snapshot leaves it false;
-            // `detect_one` marks the answer pending until the fill lands.
-            info.agent_ready = info.installed && !info.install_broken && !models.is_empty();
-        }
-        if info.agent_ready {
-            // Hide the models of providers whose stored key a live request rejects.
-            let cloud_providers: Vec<_> = providers
-                .iter()
-                .filter(|id| !local.iter().any(|(local_id, _)| local_id == id))
-                .cloned()
-                .collect();
-            let dead = match &resolved_binary {
-                Some(binary) => dead_providers(binary, &cloud_providers, &models).await,
-                None => Vec::new(),
-            };
-            if !dead.is_empty() {
-                models.retain(|model| !dead.iter().any(|p| model_provider(&model.id) == p));
-                info.account = Some(
-                    providers
-                        .iter()
-                        .map(|p| {
-                            if dead.contains(p) {
-                                format!("{p} (key rejected)")
-                            } else {
-                                p.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-                let note = format!(
-                    "{} rejected the stored API key, so its models are hidden. Re-add it with `opencode auth login`.",
-                    dead.join(", ")
-                );
-                info.agent_note = Some(match info.agent_note.take() {
-                    Some(local_note) => format!("{local_note} {note}"),
-                    None => note,
-                });
-            }
-            // Every key rejected and nothing free left: nothing can run a turn.
-            if models.is_empty() {
-                info.agent_ready = false;
-                info.auth_state = HarnessAuthState::NeedsLogin;
-            }
-            info.models = models;
-        } else if info.install_broken {
-            info.agent_note = Some(info.broken_note(OPENCODE_REINSTALL));
+        if info.install_broken {
+            info.agent_note = Some(info.broken_note("Reinstall it"));
         } else if !info.installed {
             info.agent_note = Some(
-                "Install opencode (curl -fsSL https://opencode.ai/install | bash), then configure a local model or sign in with `opencode auth login`."
+                "Install OpenCode, then configure a local model or sign in with `opencode auth login`."
                     .to_string(),
             );
-        } else if !snapshot {
-            // Installed but not ready — the snapshot leaves the diagnosis to
-            // the fill, whose catalog decides which of these actually applies.
-            if !local.is_empty() {
-                info.agent_note = Some(if available.is_empty() {
-                    "Local model server unavailable or configured model not found. Start the server, load your model, and re-check OpenCode."
-                } else {
-                    "The local server is reachable, but OpenCode did not list the configured model. Check `opencode models` and re-check OpenCode."
-                }.to_string());
-            } else if info.authenticated {
-                info.agent_note = Some(
-                    "OpenCode listed no models. Check `opencode models` and re-check OpenCode."
-                        .to_string(),
-                );
-            } else {
-                info.agent_note = Some(
-                    "Configure a local model in OpenCode, or sign in with `opencode auth login`."
-                        .to_string(),
-                );
-            }
-        }
-        if info.installed
-            && !info.install_broken
-            && !info.agent_ready
-            && !snapshot
-            && config.is_null()
-        {
-            info.agent_note = Some("Could not read OpenCode configuration. Update OpenCode and re-check to discover local models.".to_string());
         }
         if info.auth_state == HarnessAuthState::Unknown && !config.is_null() {
-            info.auth_state = if info.authenticated || info.agent_ready {
+            info.auth_state = if info.authenticated {
                 HarnessAuthState::Ready
             } else {
                 HarnessAuthState::NeedsLogin
@@ -376,6 +144,7 @@ impl OpenCode {
         if let Err(error) = crate::local::local_models::read() {
             info.agent_note = Some(error.to_string());
         }
+        info.found_providers = found_providers([], &Value::Null);
         Some(info)
     }
 }
@@ -394,34 +163,46 @@ impl Harness for OpenCode {
         true
     }
 
-    /// opencode compacts through its own summarize endpoint, which needs a live
-    /// server and a native session; without either, the shared fallback runs.
+    fn supports_compaction(&self) -> bool {
+        true
+    }
+
     async fn compact(&self, ctx: &CompactCtx) -> Result<CompactOutcome> {
         let Some(native_id) = ctx.native_session_id.as_deref() else {
             return Ok(CompactOutcome::Fallback);
         };
-        // A live session is still resumable, so a failure to compact it in
-        // place is reported rather than traded for a summary of its transcript.
-        match ctx
-            .host
+        ctx.host
             .opencode
-            .summarize(&ctx.session_id, native_id, ctx.model.as_deref())
-            .await?
-        {
-            SummarizeOutcome::Compacted => Ok(CompactOutcome::Native),
-            SummarizeOutcome::NoServer => Err(anyhow!(
-                "OpenCode is not running for this chat — send a message first, then compact"
-            )),
-            SummarizeOutcome::NoModel => Ok(CompactOutcome::Fallback),
-        }
+            .compact(
+                &ctx.project,
+                &ctx.session_id,
+                native_id,
+                ctx.model.as_deref(),
+            )
+            .await?;
+        Ok(CompactOutcome::Native)
     }
 
-    async fn one_shot(&self, request: OneShot<'_>) -> Option<String> {
-        opencode_one_shot(
-            &crate::local::opencode::resolve_binary().await.ok()?,
-            request,
-        )
-        .await
+    async fn run_one_shot(&self, request: OneShot<'_>) -> Result<String> {
+        Ok(self.one_shot_without_tools(request).await?.text)
+    }
+
+    /// OpenCode's generate route sends the model one request that declares no tools, and runs no
+    /// agent loop that could call one; a model that answers with a tool call anyway answers no text.
+    fn runs_without_tools(&self) -> bool {
+        true
+    }
+
+    async fn one_shot_without_tools(&self, request: OneShot<'_>) -> Result<OneShotReply> {
+        let _in_use = super::managed::OPENCODE_IN_USE.read().await;
+        let model = selected_generation_model(request.model)?.to_owned();
+        let binary = crate::local::opencode::resolve_binary().await?;
+        let message = format!("{}\n\n{}", request.system, request.prompt);
+        let text = v2::generate(binary, Some(model.clone()), message, request.timeout).await?;
+        if text.trim().is_empty() {
+            return Err(anyhow!("{model} answered with no text"));
+        }
+        Ok(OneShotReply { text, usage: None })
     }
 
     async fn detect(&self) -> Option<HarnessInfo> {
@@ -430,6 +211,22 @@ impl Harness for OpenCode {
 
     async fn detect_snapshot(&self) -> Option<HarnessInfo> {
         self.detect_at(true).await
+    }
+
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    async fn adopt(
+        &self,
+        chat: &std::sync::Arc<crate::local::chat::ChatHost>,
+        adoption: Adoption,
+    ) -> Result<()> {
+        chat.opencode.adopt(adoption).await
     }
 
     async fn run_turn(&self, ctx: &mut TurnCtx) -> TurnResult {
@@ -441,27 +238,30 @@ impl Harness for OpenCode {
 
     fn options(&self) -> HarnessOptions {
         // OpenCode's agent (plan/build) is independent of permission handling.
-        // Default honors configured allow/ask/deny rules; Auto-approve answers
-        // only native `ask` requests and never overrides explicit denies.
+        // Manual makes every change ask, Auto makes shell commands and anything
+        // outside the worktree ask and has orx's reviewer answer, and Full
+        // access, the default since it is what OpenCode ran as before, answers
+        // every native `ask`; none overrides an explicit deny.
         // Reasoning IS a model property in opencode, so there is no meaningful
-        // harness-wide list: the real choices are each model's `variants`, read
-        // from `opencode models --verbose` in `detect` and attached per-model.
-        // Leaving this axis empty means a model with no variants shows no
-        // picker at all, rather than falling back to a bogus union.
+        // harness-wide list: the real choices are each model's `variants`,
+        // attached per-model in `detect`. Leaving this axis empty means a model
+        // with no variants shows no picker at all, rather than falling back to
+        // a bogus union.
         HarnessOptions::none().with_permission_choices(
             vec![
+                OptionChoice::described("manual", "Manual", "Always ask before making changes"),
                 OptionChoice::described(
-                    "default",
-                    "Default",
-                    "Ask before actions that need your approval",
+                    "auto",
+                    "Auto",
+                    "Uses the same model to review each command, and asks you when unsure",
                 ),
                 OptionChoice::described(
                     "auto-approve",
-                    "Auto-approve",
-                    "Approve requests automatically, except actions you have denied",
+                    "Full access",
+                    "Approve every request without asking, except actions you have denied",
                 ),
             ],
-            "default",
+            "auto-approve",
             PlanActivation::Command,
         )
     }
@@ -497,13 +297,10 @@ impl Harness for OpenCode {
         Some(super::xdg_config_home().join("opencode"))
     }
 
-    fn skill_target(&self) -> Option<PathBuf> {
-        Some(
-            self.config_home()?
-                .join("skills")
-                .join("orx")
-                .join("SKILL.md"),
-        )
+    fn native_skill_roots(&self) -> Vec<PathBuf> {
+        self.config_home()
+            .map(|home| vec![home.join("skills")])
+            .unwrap_or_default()
     }
 
     fn skill_shim(&self) -> Option<&'static str> {
@@ -519,8 +316,386 @@ impl Harness for OpenCode {
 fn opencode_auth_path() -> Option<PathBuf> {
     let base = crate::local::shell_env::var("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")))?;
-    Some(base.join("opencode").join("auth.json"))
+        .or_else(|| crate::config::home_dir().map(|h| h.join(".local").join("share")))?;
+    Some(crate::config::test_contained(
+        base.join("opencode").join("auth.json"),
+    ))
+}
+
+/// A provider set up in the user's own OpenCode rather than by OpenResearch.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundProvider {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub npm: Option<String>,
+    /// The variables that hold its key, from its config and OpenCode, one that is set first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    pub sources: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<PathBuf>,
+    /// Deleting it from the user's OpenCode would succeed.
+    pub removable: bool,
+}
+
+/// One layer of the user's own OpenCode configuration.
+struct UserConfig {
+    /// `None` for `OPENCODE_CONFIG_CONTENT`.
+    path: Option<PathBuf>,
+    value: Value,
+    /// Strict JSON, which a rewrite keeps whole.
+    rewritable: bool,
+}
+
+/// The user's OpenCode configuration as they wrote it, without the inline content orx gives its
+/// own children: the stock directory, `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` and
+/// `OPENCODE_CONFIG_CONTENT`, later layers overriding earlier ones. Layers orx can't read or
+/// parse come back as errors beside the rest.
+fn user_configs() -> (Vec<UserConfig>, Vec<String>) {
+    let stock = super::xdg_config_home().join("opencode");
+    let custom = crate::config::env_path("OPENCODE_CONFIG").map(crate::config::test_contained);
+    let dir = crate::config::env_path("OPENCODE_CONFIG_DIR").map(crate::config::test_contained);
+    let files = [stock.join("opencode.json"), stock.join("opencode.jsonc")]
+        .into_iter()
+        .chain(custom)
+        .chain(
+            dir.into_iter()
+                .flat_map(|dir| [dir.join("opencode.json"), dir.join("opencode.jsonc")]),
+        );
+    let mut layers: Vec<UserConfig> = Vec::new();
+    let mut unread = Vec::new();
+    for path in files {
+        if layers
+            .iter()
+            .any(|layer| layer.path.as_ref() == Some(&path))
+        {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unread.push(format!("Could not read {}: {error}", path.display()));
+                continue;
+            }
+        };
+        let strict = serde_json::from_str::<Value>(&text).ok();
+        let rewritable = strict.is_some();
+        match strict.or_else(|| parse_jsonc(&text)) {
+            Some(value) => layers.push(UserConfig {
+                path: Some(path),
+                value,
+                rewritable,
+            }),
+            None => unread.push(format!(
+                "{} is not a valid OpenCode config. Fix it, then try again.",
+                path.display()
+            )),
+        }
+    }
+    if let Some(value) = crate::local::shell_env::var("OPENCODE_CONFIG_CONTENT")
+        .and_then(|content| parse_jsonc(&content.to_string_lossy()))
+    {
+        layers.push(UserConfig {
+            path: None,
+            value,
+            rewritable: false,
+        });
+    }
+    (layers, unread)
+}
+
+/// JSON with the comments and trailing commas OpenCode's config parser accepts.
+fn parse_jsonc(text: &str) -> Option<Value> {
+    let uncommented = outside_strings(text, |c, rest, out| match c {
+        '/' if rest.peek() == Some(&'/') => {
+            out.extend(rest.by_ref().find(|c| *c == '\n'));
+        }
+        '/' if rest.peek() == Some(&'*') => {
+            rest.next();
+            let mut last = ' ';
+            for c in rest.by_ref() {
+                if last == '*' && c == '/' {
+                    break;
+                }
+                last = c;
+            }
+            out.push(' ');
+        }
+        _ => out.push(c),
+    });
+    let strict = outside_strings(&uncommented, |c, rest, out| {
+        let trailing =
+            c == ',' && matches!(rest.clone().find(|c| !c.is_whitespace()), Some('}' | ']'));
+        if !trailing {
+            out.push(c);
+        }
+    });
+    serde_json::from_str(&strict).ok().filter(Value::is_object)
+}
+
+/// Copies `text`, passing each character outside a JSON string to `step`.
+fn outside_strings(
+    text: &str,
+    mut step: impl FnMut(char, &mut std::iter::Peekable<std::str::Chars>, &mut String),
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            step(c, &mut chars, &mut out);
+            continue;
+        }
+        out.push(c);
+        while let Some(c) = chars.next() {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => break,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Providers set up in the user's own OpenCode that no record or endpoint of OpenResearch's
+/// stands for: its sign-ins, its config's provider blocks, the keys in the environment its served
+/// `integrations` name, and any other provider `catalog` lists models from.
+fn found_providers<'a>(
+    catalog: impl IntoIterator<Item = &'a str>,
+    integrations: &Value,
+) -> Vec<FoundProvider> {
+    let (layers, _) = user_configs();
+    let records = crate::local::local_models::providers().unwrap_or_default();
+    let endpoints = crate::local::local_models::read().unwrap_or_default();
+    let owned = |id: &str| {
+        id == "opencode"
+            || id.starts_with(crate::local::model_routes::HOSTED_PROVIDER_PREFIX)
+            || endpoints.contains_key(id)
+            || records.contains_key(id)
+    };
+    let mut gates = json!({});
+    for layer in &layers {
+        for key in ["enabled_providers", "disabled_providers"] {
+            if let Some(list) = layer.value.get(key) {
+                gates[key] = list.clone();
+            }
+        }
+    }
+
+    let catalog: HashSet<&str> = catalog.into_iter().collect();
+    let skip = |id: &str| owned(id) || !provider_enabled(&gates, id);
+    let mut found = std::collections::BTreeMap::new();
+    for id in opencode_providers() {
+        if !skip(&id) {
+            add_source(&mut found, &id, "auth");
+        }
+    }
+    for layer in &layers {
+        for (group, base_url, package) in CONFIG_GROUPS {
+            let blocks = layer.value.get(group).and_then(Value::as_object);
+            for (id, block) in blocks.into_iter().flatten().filter(|(id, _)| !skip(id)) {
+                let entry = add_source(&mut found, id, "config");
+                let text = |pointer| block.pointer(pointer).and_then(Value::as_str);
+                if let Some(name) = text("/name") {
+                    entry.name = Some(name.to_owned());
+                }
+                if let Some(url) = text(base_url) {
+                    entry.base_url = Some(url.to_owned());
+                }
+                if let Some(npm) = text(package) {
+                    entry.npm = Some(npm.to_owned());
+                }
+                if let Some(env) = block.get("env").and_then(Value::as_array) {
+                    entry.env = env
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+                if entry.config_path.is_none() {
+                    entry.config_path.clone_from(&layer.path);
+                }
+                entry.removable &= layer.rewritable;
+            }
+        }
+    }
+    let env_keys = integrations["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|integration| {
+            let id = integration["id"].as_str();
+            let connections = integration["connections"].as_array().into_iter().flatten();
+            connections
+                .filter(|connection| connection["type"] == "env")
+                .filter_map(move |connection| Some((id?, connection["name"].as_str()?)))
+        });
+    for (id, key) in env_keys {
+        if !skip(id) && (found.contains_key(id) || catalog.contains(id)) {
+            let entry = add_source(&mut found, id, "env");
+            entry.removable = false;
+            entry.env.retain(|name| name != key);
+            entry.env.insert(0, key.to_owned());
+        }
+    }
+    for id in catalog {
+        if !skip(id) && !found.contains_key(id) {
+            add_source(&mut found, id, "catalog").removable = false;
+        }
+    }
+    // Without OpenCode's integrations, a key in the environment may also provide any of these.
+    if integrations.is_null() {
+        found.values_mut().for_each(|entry| entry.removable = false);
+    }
+    found.into_values().collect()
+}
+
+/// The config groups that set up a provider, with where each keeps its address and package:
+/// OpenCode 1's `provider` and OpenCode 2's `providers`.
+const CONFIG_GROUPS: [(&str, &str, &str); 2] = [
+    ("provider", "/options/baseURL", "/npm"),
+    ("providers", "/settings/baseURL", "/package"),
+];
+
+/// A provider id as OpenCode accepts one: any key of its config or auth.json that is not a path.
+pub(crate) fn is_found_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "opencode"
+        && !id.contains('/')
+        && !id.chars().any(char::is_control)
+}
+
+fn add_source<'a>(
+    found: &'a mut std::collections::BTreeMap<String, FoundProvider>,
+    id: &str,
+    source: &'static str,
+) -> &'a mut FoundProvider {
+    let entry = found.entry(id.to_owned()).or_insert_with(|| FoundProvider {
+        id: id.to_owned(),
+        name: None,
+        base_url: None,
+        npm: None,
+        env: Vec::new(),
+        sources: Vec::new(),
+        config_path: None,
+        removable: true,
+    });
+    if !entry.sources.contains(&source) {
+        entry.sources.push(source);
+    }
+    entry
+}
+
+/// Deletes `found` from the user's own OpenCode: its sign-in in auth.json and its provider block
+/// in each config file. Changes nothing unless every file can go, so a provider that stays set up
+/// by a file orx cannot edit keeps its sign-in too. Keys in the environment are the caller's to
+/// check: only a served OpenCode names them.
+pub(crate) fn delete_found_provider(id: &str) -> Result<()> {
+    static REWRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = REWRITE.lock().unwrap_or_else(|error| error.into_inner());
+    let (layers, unread) = user_configs();
+    if let Some(problem) = unread.into_iter().next() {
+        return Err(anyhow!("{problem}"));
+    }
+    let found = found_providers([], &Value::Null)
+        .into_iter()
+        .find(|found| found.id == id)
+        .ok_or_else(|| FoundProviderGone(id.to_owned()))?;
+    let defines = |config: &Value| {
+        CONFIG_GROUPS.iter().any(|(group, ..)| {
+            config
+                .get(group)
+                .and_then(|blocks| blocks.get(id))
+                .is_some()
+        })
+    };
+    let layers: Vec<_> = layers
+        .into_iter()
+        .filter(|layer| defines(&layer.value))
+        .collect();
+    for layer in &layers {
+        if layer.rewritable {
+            continue;
+        }
+        return Err(match &layer.path {
+            Some(path) => anyhow!(
+                "OpenResearch can't edit {} because it has comments. Remove the `{id}` provider there, then re-check OpenCode.",
+                path.display()
+            ),
+            None => anyhow!(
+                "`OPENCODE_CONFIG_CONTENT` in your environment sets up {id}. Remove it there, or turn this provider off."
+            ),
+        });
+    }
+    for path in layers.iter().filter_map(|layer| layer.path.as_ref()) {
+        rewrite_json(path, None, |config| {
+            for (group, ..) in CONFIG_GROUPS {
+                if let Some(blocks) = config.get_mut(group).and_then(Value::as_object_mut) {
+                    blocks.retain(|key, _| key != id);
+                }
+            }
+        })?;
+    }
+    if found.sources.contains(&"auth") {
+        native_store::opencode_database::sign_out_everywhere(
+            &native_store::opencode_db(NativeStore::Isolated),
+            &native_store::opencode_db(NativeStore::Legacy),
+            id,
+        )?;
+        if let Some(path) =
+            opencode_auth_path().filter(|_| auth_json_providers().iter().any(|p| p == id))
+        {
+            rewrite_json(&path, Some(0o600), |auth| {
+                if let Some(auth) = auth.as_object_mut() {
+                    auth.retain(|key, _| key != id);
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// No source orx can edit sets up this provider any more.
+#[derive(Debug)]
+pub struct FoundProviderGone(String);
+
+impl std::fmt::Display for FoundProviderGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OpenResearch can't find where your OpenCode sets up {}. Remove it in OpenCode, or turn this provider off.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for FoundProviderGone {}
+
+/// Rewrites a JSON file of the user's in place, through a link to the file it names.
+fn rewrite_json(path: &Path, mode: Option<u32>, change: impl FnOnce(&mut Value)) -> Result<()> {
+    let path = std::fs::canonicalize(path)
+        .map_err(|error| anyhow!("Could not read {}: {error}", path.display()))?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| anyhow!("Could not read {}: {error}", path.display()))?;
+    let mut value: Value = serde_json::from_str(&text).map_err(|error| {
+        anyhow!(
+            "{} is not valid JSON ({error}). Fix it, then try again.",
+            path.display()
+        )
+    })?;
+    change(&mut value);
+    let mut bytes = serde_json::to_vec_pretty(&value)?;
+    bytes.push(b'\n');
+    crate::local::git::atomic_write_with_mode(&path, &bytes, mode)
+        .map_err(|error| anyhow!("Could not write {}: {error}", path.display()))
 }
 
 /// The cheap config read for the snapshot pass: `OPENCODE_CONFIG_CONTENT`,
@@ -557,7 +732,7 @@ fn snapshot_config() -> (Value, bool) {
         // alone; the file never enters the picture.
         json!({})
     } else if let Some(custom) = crate::local::shell_env::var("OPENCODE_CONFIG") {
-        let path = PathBuf::from(custom);
+        let path = crate::config::test_contained(PathBuf::from(custom));
         let parsed = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
@@ -565,7 +740,7 @@ fn snapshot_config() -> (Value, bool) {
         parsed.unwrap_or(Value::Null)
     } else {
         let dir = crate::local::shell_env::var("OPENCODE_CONFIG_DIR")
-            .map(PathBuf::from)
+            .map(|dir| crate::config::test_contained(dir.into()))
             .unwrap_or_else(|| super::xdg_config_home().join("opencode"));
         let json = dir.join("opencode.json");
         let parsed = std::fs::read_to_string(&json)
@@ -582,8 +757,31 @@ fn snapshot_config() -> (Value, bool) {
     (config, unresolved)
 }
 
-/// Providers opencode is signed into (its auth.json is `{provider: {type}}`).
+/// Whether the user keeps OpenCode's free models on; they are unless switched off.
+pub(crate) fn free_models_offered() -> bool {
+    crate::store::Store::open()
+        .and_then(|store| store.ui_state())
+        .map_or(true, |state| state.opencode_free_models)
+}
+
+/// Providers the user's own OpenCode is signed into: OpenCode 1's auth.json and OpenCode 2's database.
 fn opencode_providers() -> Vec<String> {
+    let mut ids = auth_json_providers();
+    let db = native_store::opencode_db(NativeStore::Legacy);
+    match native_store::opencode_database::credential_integrations(&db) {
+        Ok(found) => ids.extend(found),
+        Err(error) => eprintln!(
+            "orx up: could not read OpenCode's sign-ins in {}: {error:#}",
+            db.display()
+        ),
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Providers signed in through auth.json, which is `{provider: {type}}`.
+fn auth_json_providers() -> Vec<String> {
     let Some(auth) = opencode_auth_path().and_then(read_json) else {
         return Vec::new();
     };
@@ -593,107 +791,8 @@ fn opencode_providers() -> Vec<String> {
     }
 }
 
-/// Providers whose stored key a live request rejects: one tiny read-only
-/// request per provider on its first catalogued model. Verdicts are kept per
-/// auth.json version so a paid probe runs once, not once per detection, and
-/// only when the child actually answered — a timeout or spawn failure is not
-/// remembered, so a dead key is still found on the next detection.
-async fn dead_providers(
-    binary: &ResolvedBinary,
-    providers: &[String],
-    models: &[ModelInfo],
-) -> Vec<String> {
-    static VERDICTS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    let verdicts = VERDICTS.get_or_init(Default::default);
-    let version = opencode_auth_path()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let probes = providers.iter().filter_map(|provider| {
-        let model = models
-            .iter()
-            .find(|model| model_provider(&model.id) == provider)?
-            .id
-            .clone();
-        let key = format!("{version}:{provider}");
-        let cached = verdicts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .copied();
-        Some(async move {
-            let dead = match cached {
-                Some(dead) => dead,
-                None => {
-                    let dead = probe_rejects_key(binary, &model).await;
-                    if let Some(dead) = dead {
-                        verdicts
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(key, dead);
-                    }
-                    dead.unwrap_or(false)
-                }
-            };
-            dead.then(|| provider.clone())
-        })
-    });
-    futures::future::join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
-}
-
-/// `Some(true)` when the provider answered with an authentication error,
-/// `Some(false)` for any other answer, `None` when the child never answered.
-async fn probe_rejects_key(binary: &ResolvedBinary, model: &str) -> Option<bool> {
-    let out = opencode_child(
-        binary,
-        Some(model),
-        "Reply with the single word ok",
-        KEY_PROBE_TIMEOUT,
-    )
-    .await?;
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Some(!out.status.success() && is_auth_rejection(&text))
-}
-
-/// Phrases the major providers use when a key is invalid, revoked, or expired.
-/// A bare `401` is deliberately absent: line numbers and counts contain it.
-const AUTH_REJECTION_MARKERS: &[&str] = &[
-    "api key not valid",
-    "invalid api key",
-    "incorrect api key",
-    "invalid x-api-key",
-    "invalid_api_key",
-    "authentication_error",
-    "authentication failed",
-    "unauthorized",
-    "status 401",
-    "http 401",
-    "code 401",
-    "error 401",
-    "(401)",
-    "key has expired",
-    "api key expired",
-    "no auth credentials",
-];
-
-fn is_auth_rejection(output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    AUTH_REJECTION_MARKERS.iter().any(|m| lower.contains(m))
-}
-
-/// The `provider` half of an opencode `provider/model` id.
 fn model_provider(id: &str) -> &str {
-    id.split_once('/').map(|(p, _)| p).unwrap_or(id)
+    id.split_once('/').map_or(id, |(provider, _)| provider)
 }
 
 fn local_providers(config: &Value) -> Vec<(&str, &Value)> {
@@ -725,413 +824,23 @@ fn provider_enabled(config: &Value, id: &str) -> bool {
         && !contains("disabled_providers").unwrap_or(false)
 }
 
-fn apply_configured_labels(models: &mut [ModelInfo], config: &Value) {
-    for model in models
-        .iter_mut()
-        .filter(|model| model.display_name.is_none())
-    {
-        if let Some((provider, id)) = model.id.split_once('/') {
-            model.display_name = config
-                .get("provider")
-                .and_then(|providers| providers.get(provider))
-                .and_then(|provider| provider.get("models"))
-                .and_then(|models| models.get(id))
-                .and_then(|model| model.get("name"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-        }
-    }
+fn selected_generation_model(model: Option<&str>) -> Result<&str> {
+    model
+        .filter(|model| !model.trim().is_empty())
+        .ok_or_else(|| anyhow!("Select an OpenCode model before generating text."))
 }
-
-async fn available_local_models(providers: &[(&str, &Value)]) -> HashSet<String> {
-    let probes = providers.iter().map(|(id, provider)| async move {
-        let advertised = crate::local::local_models::discover(&crate::local::local_models::Probe {
-            base_url: provider.pointer("/options/baseURL")?.as_str()?.to_owned(),
-            api_key: provider
-                .pointer("/options/apiKey")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        })
-        .await
-        .ok()?;
-        let models = provider.get("models")?.as_object()?;
-        Some(
-            models
-                .iter()
-                .filter_map(|(model, options)| {
-                    let api_id = options.get("id").and_then(Value::as_str).unwrap_or(model);
-                    advertised
-                        .iter()
-                        .any(|entry| entry == api_id)
-                        .then(|| format!("{id}/{model}"))
-                })
-                .collect::<Vec<_>>(),
-        )
-    });
-    futures::future::join_all(probes)
-        .await
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect()
-}
-
-/// `opencode models --verbose` — the ground truth for what the agent can run
-/// *and* for each model's reasoning `variants`.
-///
-/// `--verbose` prints, per model, a `provider/model` header line followed by a
-/// pretty-printed JSON object. We parse it for the `variants` map because
-/// reasoning in opencode is a genuine per-model property (issue #123):
-/// `gemini-3-flash` offers `minimal…high`, `deepseek-v4-flash` offers
-/// `low…max`, and plenty of models offer none at all.
-///
-/// Falls back to the plain `opencode models` id list if `--verbose` is
-/// unavailable or unparseable, so an older/newer opencode still yields models
-/// (just without per-model variants).
-async fn opencode_models(bin: PathBuf) -> (Vec<super::ModelInfo>, HashSet<String>) {
-    let verbose = run_models(bin.clone(), &["models", "--verbose"]).await;
-    if let Some(out) = &verbose {
-        let parsed = parse_verbose_models(out);
-        if !parsed.is_empty() {
-            let public = parse_verbose_models_filtered(out, true)
-                .into_iter()
-                .map(|model| model.id)
-                .collect();
-            return (parsed, public);
-        }
-    }
-    let Some(plain) = run_models(bin, &["models"]).await else {
-        return (Vec::new(), HashSet::new());
-    };
-    (
-        model_id_lines(&plain).map(super::ModelInfo::new).collect(),
-        HashSet::new(),
-    )
-}
-
-/// One headless request on a throwaway `opencode run` child on
-/// `request.model`, else the user's default model. opencode's server no
-/// longer retitles parent sessions itself (only sub-agent child sessions get
-/// task-description titles), so titles run through here like the
-/// claude/codex one-shot children. opencode has no system-prompt flag, so
-/// `system` leads the message. Any failure lands on `None` and the caller
-/// keeps its fallback.
-async fn opencode_one_shot(binary: &ResolvedBinary, request: OneShot<'_>) -> Option<String> {
-    let message = format!("{}\n\n{}", request.system, request.prompt);
-    if binary.protocol == crate::local::opencode::Protocol::V2 {
-        return v2::generate(
-            binary.clone(),
-            request.model.map(str::to_owned),
-            message,
-            request.timeout,
-        )
-        .await
-        .ok();
-    }
-    let out = opencode_child(binary, request.model, &message, request.timeout).await?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// Run one unattended `opencode run` to completion, or `None` if it could
-/// not be started, had no isolated store, or ran past `timeout`.
-///
-/// The message embeds untrusted text, so the child must not be able to act on
-/// it: the built-in read-only `plan` agent denies writes, `--pure` skips
-/// external plugins, and the temp cwd keeps any residual reads away from real
-/// repos. A tool call that still asks for permission just blocks the child
-/// until the timeout kills it.
-async fn opencode_child(
-    binary: &ResolvedBinary,
-    model: Option<&str>,
-    message: &str,
-    timeout: Duration,
-) -> Option<std::process::Output> {
-    let db = native_store::prepare_opencode(NativeStore::Isolated).ok()?;
-    let lease = crate::local::opencode::prepare_database(binary, &db)
-        .await
-        .ok()?;
-    let mut cmd = tokio::process::Command::new(&binary.path);
-    cmd.args(["run", "--agent", "plan", "--pure"]);
-    cmd.args(model.iter().flat_map(|model| ["--model", model]))
-        .arg(message)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .current_dir(std::env::temp_dir());
-    crate::local::local_models::prepare_env(&mut cmd, model).ok()?;
-    // Stateless V1 calls must not race chat startup when initializing its database.
-    cmd.env("OPENCODE_DB", ":memory:");
-    cmd.env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
-        .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
-        .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
-    // Plain text only — an ANSI-colorizing CLI (or a synced FORCE_COLOR) would
-    // otherwise write escape codes straight into the reply.
-    cmd.env("NO_COLOR", "1");
-    let binary = binary.clone();
-    tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        // The task owns the lease until the child is reaped, even if its caller is cancelled.
-        let _lease = lease;
-        binary.check_unchanged().ok()?;
-        let (mut child, _permit) = super::detect::detect_spawn_child(cmd).await.ok()?;
-        let mut stdout = child.stdout.take()?;
-        let mut stderr = child.stderr.take()?;
-        let output = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).await.ok()?;
-            Some(bytes)
-        });
-        let errors = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).await.ok()?;
-            Some(bytes)
-        });
-        let status = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(status)) => Some(status),
-            _ => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                None
-            }
-        };
-        let stdout = output.await.ok().flatten();
-        let stderr = errors.await.ok().flatten();
-        Some(std::process::Output {
-            status: status?,
-            stdout: stdout?,
-            stderr: stderr?,
-        })
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// Run `opencode <args>` in the home dir, returning stdout on success.
-/// File redirection avoids the truncated piped config output reported in #307.
-/// Takes a bare path rather than `ResolvedBinary` so detection can spawn the
-/// catalog children before resolution settles — a binary swapped mid-detect
-/// just answers as whatever it now is, and the next pass re-verifies.
-async fn run_models(bin: PathBuf, args: &[&str]) -> Option<String> {
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(args)
-        .current_dir(dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    crate::local::local_models::prepare_env(&mut cmd, None).ok()?;
-    cmd.env("OPENCODE_DB", ":memory:")
-        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
-        // The probe runs from the home dir, so project-layer discovery is
-        // already empty — skipping the scan outright is ~1s off the child's
-        // startup (measured on Windows).
-        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
-        .env("OPENCODE_CONFIG_PROJECT_DISABLE", "1")
-        // Serve the catalog bundled into the binary instead of refreshing
-        // models.dev — ~1.2s off a cold first-install run, and opencode
-        // refreshes its own cache on the next real launch anyway.
-        .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
-        // Nothing the catalog probe prints depends on plugins, LSP servers,
-        // the claude-code bridge, or terminal chrome — each disabled piece is
-        // startup work the child skips (~0.8s combined on Windows).
-        .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1")
-        .env("OPENCODE_DISABLE_LSP_DOWNLOAD", "1")
-        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
-        .env("OPENCODE_DISABLE_PRUNE", "1")
-        .env("OPENCODE_DISABLE_AUTOCOMPACT", "1")
-        .env("OPENCODE_DISABLE_TERMINAL_TITLE", "1")
-        .env("NO_COLOR", "1");
-    let path = std::env::temp_dir().join(format!("orx-opencode-stdout-{}", uuid::Uuid::new_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    cmd.stdout(std::process::Stdio::from(options.open(&path).ok()?));
-    let status = {
-        // The lane is acquired before the deadline, but the spawn itself is
-        // inside it — a `CreateProcess` wedged on an AV scan must not hold the
-        // fill (and its single-flight flag) forever. On timeout the dropped
-        // future kills the child via `kill_on_drop`.
-        let permit = super::detect::detect_spawn_permit().await;
-        tokio::time::timeout(Duration::from_secs(20), async move {
-            let (mut child, _permit) = super::detect::spawn_with_permit(cmd, permit).await.ok()?;
-            child.wait().await.ok()
-        })
-        .await
-        .ok()
-        .flatten()
-    };
-    let stdout = std::fs::read(&path).ok();
-    std::fs::remove_file(&path).ok();
-    let stdout = stdout?;
-    matches!(status, Some(status) if status.success())
-        .then(|| String::from_utf8_lossy(&stdout).into_owned())
-}
-
-/// The bare `provider/model` id lines of plain `opencode models` output.
-fn model_id_lines(out: &str) -> impl Iterator<Item = &str> {
-    out.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && l.contains('/'))
-}
-
-/// Parse `opencode models --verbose` into models + their variant ids.
-///
-/// The format is a repeating `header line` + `{ … }` JSON block. We walk lines,
-/// treat any non-`{`-starting line containing `/` as a header, and accumulate
-/// the following block until braces balance — brace counting (rather than
-/// "next header") keeps a `}` inside a nested object from ending the block
-/// early.
-///
-/// The counter skips braces inside JSON string literals. That is not
-/// hypothetical tidiness: a single `{` in any free-text field (a model `name`
-/// or description) would otherwise desynchronize the depth, and since it can
-/// never balance again the loop would swallow the entire rest of the output —
-/// dropping every later model, and quietly, because a partial parse doesn't
-/// trigger the plain-list fallback.
-fn parse_verbose_models(out: &str) -> Vec<super::ModelInfo> {
-    parse_verbose_models_filtered(out, false)
-}
-
-fn parse_verbose_models_filtered(out: &str, public_only: bool) -> Vec<super::ModelInfo> {
-    let mut models = Vec::new();
-    let mut lines = out.lines().peekable();
-    while let Some(line) = lines.next() {
-        let header = line.trim();
-        if header.is_empty() || !header.contains('/') || header.starts_with('{') {
-            continue;
-        }
-        if !lines
-            .peek()
-            .is_some_and(|l| l.trim_start().starts_with('{'))
-        {
-            continue;
-        }
-        let mut block = String::new();
-        let mut depth = 0usize;
-        let mut in_str = false;
-        let mut esc = false;
-        for body in lines.by_ref() {
-            for ch in body.chars() {
-                match ch {
-                    _ if esc => esc = false,
-                    '\\' if in_str => esc = true,
-                    '"' => in_str = !in_str,
-                    '{' if !in_str => depth += 1,
-                    '}' if !in_str => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            // Neither a string literal nor an escape spans lines in this
-            // output, so reset both: an unterminated quote would otherwise
-            // invert `in_str` for every following line, stop brace counting
-            // entirely, and swallow the rest of the output — the same silent
-            // model-dropping failure the string tracking exists to prevent.
-            esc = false;
-            in_str = false;
-            block.push_str(body);
-            block.push('\n');
-            if depth == 0 {
-                break;
-            }
-        }
-        // An unparseable block still yields the model, just without variants —
-        // never drop a model the CLI reported.
-        let parsed = serde_json::from_str::<Value>(&block).ok();
-        if public_only
-            && !(header.starts_with("opencode/")
-                && parsed
-                    .as_ref()
-                    .and_then(|v| v.pointer("/cost/input"))
-                    .and_then(Value::as_f64)
-                    == Some(0.0)
-                && parsed
-                    .as_ref()
-                    .and_then(|v| v.pointer("/cost/output"))
-                    .and_then(Value::as_f64)
-                    == Some(0.0))
-        {
-            continue;
-        }
-        let variants = parsed.as_ref().and_then(variant_ids);
-        let name = parsed
-            .as_ref()
-            .and_then(|v| v.get("name"))
-            .and_then(Value::as_str);
-        let model = match variants {
-            Some(ids) => {
-                let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                super::ModelInfo::new(header).with_reasoning(&refs)
-            }
-            None => super::ModelInfo::new(header),
-        };
-        models.push(model.with_label(name, None));
-    }
-    models
-}
-
-/// The variant ids of one model's verbose JSON, ordered weakest → strongest.
-///
-/// `Some(vec![])` (an empty `variants` map) is distinct from `None` (no
-/// `variants` key at all): the former hides the picker, the latter falls back.
-///
-/// Ordering is imposed here rather than taken from the JSON: `serde_json`'s
-/// default `Map` is a `BTreeMap`, so object keys arrive alphabetically
-/// (`high, low, max, medium, xhigh`) and a picker in that order is nonsense.
-/// Sorting by `OPENCODE_VARIANTS` restores the intended ramp.
-fn variant_ids(model: &Value) -> Option<Vec<String>> {
-    let variants = model.get("variants")?;
-    let mut ids: Vec<String> = if let Some(map) = variants.as_object() {
-        map.keys().cloned().collect()
-    } else {
-        // Tolerate an array form (`[]` is what an empty map serializes to in
-        // some opencode builds — observed locally).
-        variants
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect()
-    };
-    // Known ids ramp in canonical order; anything unrecognized sorts after
-    // them, alphabetically, so a new opencode variant still shows up.
-    ids.sort_by_key(|id| {
-        let rank = OPENCODE_VARIANTS
-            .iter()
-            .position(|v| v == id)
-            .unwrap_or(OPENCODE_VARIANTS.len());
-        (rank, id.clone())
-    });
-    Some(ids)
-}
-
-/// The variant ids opencode's catalog is known to use, weakest → strongest.
-/// This ORDERS a model's variants for display (see `variant_ids`); it is not an
-/// allowlist — opencode's catalog is the authority on what exists.
-const OPENCODE_VARIANTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Session reasoning id → opencode's top-level `variant` value.
 ///
 /// Only the `default` sentinel (and an absent level) send nothing; every other
-/// value is forwarded as-is. Deliberately NOT filtered against
-/// `OPENCODE_VARIANTS`: the ids come from opencode's own catalog, and
-/// `variant_ids` goes out of its way to keep ones this build doesn't recognize
-/// so a new variant still reaches the picker. Filtering here would offer such a
-/// choice and then silently ignore it. `run_turn` has only the model id and
-/// must not re-shell `opencode models` (a 20s subprocess) per turn, so opencode
-/// itself is the validator of last resort.
+/// value is forwarded as-is, since the ids come from opencode's own catalog and
+/// opencode itself is the validator of last resort.
 fn opencode_variant(level: Option<&str>) -> Option<&str> {
     level.filter(|l| *l != REASONING_DEFAULT_ID)
 }
 
 /// opencode part → wire part (the shapes are already close).
-fn to_wire_part(part: &Value) -> Option<WirePart> {
+pub(crate) fn to_wire_part(part: &Value) -> Option<WirePart> {
     let id = part.get("id")?.as_str()?.to_string();
     let kind = part.get("type")?.as_str()?;
     match kind {
@@ -1144,6 +853,7 @@ fn to_wire_part(part: &Value) -> Option<WirePart> {
             prompt: None,
             phase: None,
             children: Vec::new(),
+            orx: None,
         }),
         "tool" => {
             let state = part.get("state");
@@ -1175,125 +885,21 @@ fn to_wire_part(part: &Value) -> Option<WirePart> {
                 prompt: None,
                 phase: None,
                 children: Vec::new(),
+                orx: None,
             })
         }
         _ => None,
     }
 }
 
-/// The id of the most-recent top-level `task` tool part not yet linked to a
-/// child session — the row a freshly-spawned sub-agent session belongs to.
-/// opencode's `session.created` carries the child's `parentID` (our session) but
-/// not the spawning tool call, so we attribute to the latest unclaimed `task`
-/// row; in the common single-task case this is exact.
-///
-/// Only top-level `task` rows are candidates, so nesting is one level deep: a
-/// sub-agent that spawns its *own* sub-agent emits a `session.created` whose
-/// `parentID` is the child session (not ours), so the grandchild isn't
-/// registered and its events fall through to the foreign-session drop.
-fn newest_task_part_id(parts: &[WirePart], claimed: &HashMap<String, String>) -> Option<String> {
-    let taken: HashSet<&str> = claimed.values().map(String::as_str).collect();
-    parts
+/// The chosen labels, then a typed answer, which OpenCode takes as a label of
+/// the user's own.
+fn submitted_answers(answers: &[String], note: Option<&String>) -> Vec<String> {
+    answers
         .iter()
-        .rev()
-        .find(|p| p.tool.as_deref() == Some("task") && !taken.contains(p.id.as_str()))
-        .map(|p| p.id.clone())
-}
-
-/// opencode `permission.asked` payload → a `permission` card. The permission
-/// request id rides on `native_id` so the reply can address
-/// `POST /session/{sid}/permissions/{id}`. `permission` is opencode's tool
-/// group (e.g. `bash`, `edit`); the metadata carries the concrete call detail.
-fn permission_card(props: &Value) -> Option<WirePrompt> {
-    let id = props.get("id").and_then(Value::as_str)?.to_string();
-    Some(WirePrompt {
-        kind: "permission".into(),
-        tool: props
-            .get("permission")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        // The event's `metadata` is the closest thing to a tool input summary
-        // the UI can render (command / file / etc., shape varies by tool).
-        tool_input: props.get("metadata").filter(|m| !m.is_null()).cloned(),
-        native_id: Some(id),
-        ..Default::default()
-    })
-}
-
-/// opencode `question.asked` payload → a `question` card. opencode's
-/// `QuestionInfo` (`{question, header, options:[{label,description}], multiple}`)
-/// is the same shape as Claude's AskUserQuestion, so it maps 1:1. Only the first
-/// question is surfaced (the composer answers one at a time); its request id
-/// rides on `native_id` for `POST /question/{id}/reply`.
-fn question_card(props: &Value, plan_exit_calls: &HashSet<String>) -> Option<WirePrompt> {
-    let id = props.get("id").and_then(Value::as_str)?.to_string();
-    let q = props
-        .get("questions")
-        .and_then(Value::as_array)
-        .and_then(|qs| qs.first())?;
-    let options = q
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|opts| {
-            opts.iter()
-                .filter_map(|o| {
-                    Some(WireQuestionOption {
-                        label: o.get("label").and_then(Value::as_str)?.to_string(),
-                        description: o
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(WirePrompt {
-        kind: "question".into(),
-        question: q
-            .get("question")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        header: q.get("header").and_then(Value::as_str).map(str::to_string),
-        options,
-        multi_select: q.get("multiple").and_then(Value::as_bool).unwrap_or(false),
-        plan_exit: props
-            .get("tool")
-            .and_then(|tool| tool.get("callID"))
-            .and_then(Value::as_str)
-            .is_some_and(|call_id| plan_exit_calls.contains(call_id)),
-        native_id: Some(id),
-        ..Default::default()
-    })
-}
-
-/// POST a permission decision to the live serve session (v1 API). `response` is
-/// `once` | `always` | `reject`.
-async fn post_permission(
-    http: &reqwest::Client,
-    base: &str,
-    native_session: &str,
-    permission_id: &str,
-    response: &str,
-) -> Result<()> {
-    http.post(format!(
-        "{base}/session/{native_session}/permissions/{permission_id}"
-    ))
-    .json(&json!({ "response": response }))
-    .send()
-    .await?
-    .error_for_status()?;
-    Ok(())
-}
-
-fn submitted_answers<'a>(answers: &'a [String], note: Option<&'a String>) -> &'a [String] {
-    if !answers.is_empty() {
-        answers
-    } else {
-        note.filter(|note| !note.trim().is_empty())
-            .map(std::slice::from_ref)
-            .unwrap_or_default()
-    }
+        .chain(note.filter(|note| !note.trim().is_empty()))
+        .cloned()
+        .collect()
 }
 
 /// Deliver an answered card's reply to the live serve session, unblocking the
@@ -1301,16 +907,13 @@ fn submitted_answers<'a>(answers: &'a [String], note: Option<&'a String>) -> &'a
 /// question → `{answers: [[label,...]]}` (or reject). The reply target is the
 /// card's `native_id` (the opencode permission/question request id).
 async fn reply_inline(ctx: &ResumeCtx, prompt: &WirePrompt, answer: &PromptAnswer) -> Result<()> {
-    let request_id = prompt
-        .native_id
-        .as_deref()
-        .ok_or_else(|| anyhow!("opencode prompt has no reply id"))?;
     // The reply only lands if the turn is still paused waiting for it. If the
     // turn already ended (errored / interrupted), serve may still accept the
     // POST but no one is consuming the resumed stream, so the reply would be
-    // lost and the card would falsely mark resolved. Reject it instead — the
-    // card stays actionable and the user sees the turn is no longer live.
+    // lost and the card would falsely mark answered.
     if !ctx.is_busy().await {
+        ctx.host
+            .resolve_zombie_prompt(&ctx.session_id, &answer.prompt_id);
         return Err(anyhow!(
             "this turn is no longer running — its prompt can't be answered"
         ));
@@ -1324,49 +927,7 @@ async fn reply_inline(ctx: &ResumeCtx, prompt: &WirePrompt, answer: &PromptAnswe
         .endpoint_for(&ctx.session_id)
         .await
         .ok_or_else(|| anyhow!("OpenCode serve is not running"))?;
-    if endpoint.protocol == crate::local::opencode::Protocol::V2 {
-        return v2::reply(ctx, &endpoint, prompt, answer).await;
-    }
-    let base = endpoint.base_url;
-    let http = &endpoint.client;
-
-    match prompt.kind.as_str() {
-        "permission" => {
-            // approve → "always" (so the same tool won't re-prompt this turn);
-            // reject closes it. The reply is session-scoped in opencode's v1 API.
-            let native_session = ctx.native_session_id.as_deref().ok_or_else(|| {
-                anyhow!("opencode session has no native id — cannot deliver the reply")
-            })?;
-            let response = if answer.approve { "always" } else { "reject" };
-            post_permission(http, &base, native_session, request_id, response).await?;
-        }
-        "question" => {
-            let submitted = submitted_answers(&answer.answers, answer.note.as_ref());
-            if submitted.is_empty() {
-                // No selection: reject the question rather than reply empty, so
-                // opencode surfaces the model's fallback path.
-                http.post(format!("{base}/question/{request_id}/reject"))
-                    .json(&json!({}))
-                    .send()
-                    .await?
-                    .error_for_status()?;
-            } else {
-                // opencode takes an array of answers, one per question; we only
-                // surface the first question, so send a single answer array.
-                http.post(format!("{base}/question/{request_id}/reply"))
-                    .json(&json!({ "answers": [submitted] }))
-                    .send()
-                    .await?
-                    .error_for_status()?;
-            }
-        }
-        other => {
-            return Err(anyhow!(
-                "opencode cannot reply to a `{other}` prompt inline"
-            ))
-        }
-    }
-    Ok(())
+    v2::reply(ctx, &endpoint, prompt, answer).await
 }
 
 /// Session mode → opencode built-in agent name. `Plan` runs the read-only
@@ -1382,7 +943,7 @@ fn opencode_agent(plan_mode: bool) -> &'static str {
 }
 
 fn opencode_auto_approve(mode: Option<PermissionMode>) -> bool {
-    matches!(mode, Some(PermissionMode::Auto))
+    matches!(mode, Some(PermissionMode::Bypass))
 }
 
 fn plan_exit_transition(prompt: &WirePrompt, answer: &PromptAnswer) -> Option<bool> {
@@ -1392,37 +953,6 @@ fn plan_exit_transition(prompt: &WirePrompt, answer: &PromptAnswer) -> Option<bo
             .iter()
             .any(|choice| choice.eq_ignore_ascii_case("yes"))
     })
-}
-
-#[derive(Debug)]
-struct OpenCodeSetupHttpError {
-    status: reqwest::StatusCode,
-    retry_after: Option<Duration>,
-}
-
-impl std::fmt::Display for OpenCodeSetupHttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "OpenCode setup returned HTTP {}", self.status)
-    }
-}
-
-impl std::error::Error for OpenCodeSetupHttpError {}
-
-fn opencode_setup_response(response: reqwest::Response) -> Result<reqwest::Response> {
-    if response.status().is_success() {
-        return Ok(response);
-    }
-    let retry_after = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs);
-    Err(OpenCodeSetupHttpError {
-        status: response.status(),
-        retry_after,
-    }
-    .into())
 }
 
 async fn ensure_runtime(
@@ -1475,106 +1005,18 @@ async fn ensure_runtime(
     result
 }
 
-async fn opencode_setup_attempt(
-    ctx: &mut TurnCtx,
-    store: NativeStore,
-    binary: &crate::local::opencode::ResolvedBinary,
-    database: &Path,
-) -> Result<(String, String, reqwest::Response)> {
-    let status = ensure_runtime(ctx, store, binary.clone(), database.to_owned()).await?;
-    let port = status
-        .port
-        .ok_or_else(|| anyhow!("opencode agent has no port"))?;
-    let base = format!("http://127.0.0.1:{port}");
-    let native_id = match &ctx.native_session_id {
-        Some(id) => id.clone(),
-        None => {
-            let response = ctx
-                .http()
-                .post(format!("{base}/session"))
-                .header("content-type", "application/json")
-                .body("{}")
-                .send()
-                .await?;
-            let session: Value = opencode_setup_response(response)?.json().await?;
-            let id = session
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("opencode session response had no id"))?
-                .to_string();
-            ctx.persist_native_session_id(&id)?;
-            id
-        }
-    };
-    let events = ctx.http().get(format!("{base}/event")).send().await?;
-    let events = opencode_setup_response(events)?;
-    Ok((native_id, base, events))
-}
-
-async fn opencode_pre_accept_setup(
-    ctx: &mut TurnCtx,
-    store: NativeStore,
-    binary: &crate::local::opencode::ResolvedBinary,
-    database: &Path,
-) -> Result<(String, String, reqwest::Response)> {
-    loop {
-        let remaining = ctx.orx_retry_remaining();
-        let attempt = opencode_setup_attempt(ctx, store, binary, database);
-        let result = match remaining {
-            Some(remaining) => tokio::time::timeout(remaining, attempt)
-                .await
-                .map_err(|_| anyhow!("OpenCode setup exceeded the ORX retry budget"))?,
-            None => attempt.await,
-        };
-        match result {
-            Ok(setup) => {
-                ctx.clear_retry_status();
-                return Ok(setup);
-            }
-            Err(error) => {
-                let (retryable, explicit) =
-                    if let Some(http) = error.downcast_ref::<OpenCodeSetupHttpError>() {
-                        (
-                            http.status.as_u16() == 408
-                                || http.status.as_u16() == 429
-                                || http.status.is_server_error(),
-                            http.retry_after,
-                        )
-                    } else if let Some(request) = error.downcast_ref::<reqwest::Error>() {
-                        (
-                            request.is_connect() || request.is_timeout() || request.is_request(),
-                            None,
-                        )
-                    } else {
-                        (false, None)
-                    };
-                let retry = retryable
-                    .then(|| ctx.schedule_orx_retry(explicit))
-                    .flatten();
-                let Some((retry_number, delay)) = retry else {
-                    ctx.mark_delivery(DeliveryState::NotSent);
-                    ctx.mark_terminal_failure("opencode_setup", error.to_string());
-                    return Err(error);
-                };
-                ctx.show_retry_status(
-                    "orx",
-                    "Reconnecting to OpenCode",
-                    retry_number as i64 + 1,
-                    Some(ORX_MAX_ATTEMPTS as i64),
-                    Some(crate::store::now_ms() + delay.as_millis() as i64),
-                );
-                tokio::time::sleep(delay).await;
-            }
-        }
-    }
-}
-
 async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
+    let _in_use = super::managed::OPENCODE_IN_USE.read().await;
+    ctx.host.opencode.release_resume(&ctx.session_id).await;
+    if let Some(resume) = ctx.resume.take() {
+        return v2::resume_turn(ctx, resume).await;
+    }
+    if let Some(model) = ctx.model.as_deref() {
+        crate::commands::up::model_feed::ensure_offered(model)?;
+    }
     // Native permission and question requests die with their turn. Clear any
     // crash/restart leftovers before a new live request can be surfaced.
-    ctx.host
-        .resolve_stale_prompts(&ctx.session_id, true)
-        .await?;
+    ctx.host.resolve_stale_prompts(&ctx.session_id, true)?;
 
     let native_session = match ctx.native_session_id.clone() {
         Some(id) => tokio::task::spawn_blocking(move || native_store::opencode_session(&id))
@@ -1587,7 +1029,7 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
         .map(|session| session.store)
         .unwrap_or(NativeStore::Isolated);
     if ctx.native_session_id.is_some() && native_session.is_none() {
-        if let Some(recovery) = super::native_recovery_context(ctx, "OpenCode") {
+        if let Some(recovery) = super::native_recovery_context(ctx, "OpenCode")? {
             ctx.text = format!("{recovery}\n\n{}", ctx.text);
         }
         ctx.native_session_id = None;
@@ -1598,158 +1040,39 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
         Some(session) => session.path,
         None => native_store::prepare_opencode(store)?,
     };
-    if binary.protocol == crate::local::opencode::Protocol::V2 {
-        return v2::run_turn(ctx, store, binary, database).await;
-    }
-    let (native_id, base, events) =
-        opencode_pre_accept_setup(ctx, store, &binary, &database).await?;
-    let mut stream = events.bytes_stream();
-
-    let mut body = json!({
-        "parts": [{ "type": "text", "text": ctx.text }],
-        // Select opencode's built-in agent from the session's mode: `plan` (the
-        // read-only planning agent — allows inspection, denies edits) vs `build`
-        // (the default). The message endpoint takes `agent` directly (verified),
-        // so no separate switch call is needed.
-        "agent": opencode_agent(ctx.plan_mode),
-    });
-    if let Some(model) = &ctx.model {
-        if let Some((provider, model_id)) = model.split_once('/') {
-            body["model"] = json!({ "providerID": provider, "modelID": model_id });
-        }
-    }
-    // Reasoning → opencode's provider-specific `variant` (the serve API's
-    // session-message field, mirroring `opencode run --variant`). Omitted for
-    // `Default`, so the model's own reasoning default stands (issue #123).
-    if let Some(variant) = opencode_variant(ctx.reasoning_level.as_deref()) {
-        body["variant"] = json!(variant);
-    }
-    let turn_started_at = crate::store::now_ms();
-    let send = ctx
-        .http()
-        .post(format!("{base}/session/{native_id}/message"))
-        .json(&body)
-        .send();
-    ctx.persist_delivery(DeliveryState::Unknown)?;
-    tokio::pin!(send);
-
-    // Parts are attributed via message.updated role info; a part arriving
-    // before its message would be misfiled, and assistant messages are always
-    // announced before their parts stream.
-    let mut assistant_msgs: HashSet<String> = HashSet::new();
-    // Sub-agent child sessions spawned by a `task` tool this turn: child
-    // sessionID → the task spawn part's id. Their events (a foreign sessionID)
-    // route into that part's `children` instead of being dropped.
-    let mut sub_sessions: HashMap<String, String> = HashMap::new();
-    // Native plan exit is an ordinary `question.asked`; connect it to the
-    // preceding `plan_exit` tool through the question's `tool.callID`.
-    let mut plan_exit_calls: HashSet<String> = HashSet::new();
-    let mut buf = String::new();
-
-    loop {
-        tokio::select! {
-            chunk = stream.next() => {
-                let Some(chunk) = chunk else {
-                    return Err(anyhow!("opencode event stream ended mid-turn"));
-                };
-                buf.push_str(&String::from_utf8_lossy(&chunk?));
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim().to_string();
-                    buf.drain(..=pos);
-                    let Some(data) = line.strip_prefix("data: ") else { continue };
-                    let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
-                    if let Some(part) = event
-                        .get("properties")
-                        .and_then(|props| props.get("part"))
-                        .filter(|part| {
-                            part.get("sessionID").and_then(Value::as_str) == Some(native_id.as_str())
-                                && part.get("type").and_then(Value::as_str) == Some("tool")
-                                && part.get("tool").and_then(Value::as_str) == Some("plan_exit")
-                        })
-                    {
-                        if let Some(call_id) = part.get("callID").and_then(Value::as_str) {
-                            plan_exit_calls.insert(call_id.to_string());
-                        }
-                    }
-                    // Interactive prompts (permission/question) pause the turn and
-                    // are handled async (emit a card, or auto-reply per mode); all
-                    // other events are message/part updates handled synchronously.
-                    if !handle_prompt_event(
-                        ctx,
-                        &native_id,
-                        &base,
-                        &event,
-                        &plan_exit_calls,
-                    )
-                    .await?
-                    {
-                        handle_event(ctx, &native_id, &event, &mut assistant_msgs, &mut sub_sessions);
-                    }
-                }
-            }
-            resp = &mut send => {
-                // Turn done — the response body is the final assistant message;
-                // merge its parts as the authoritative versions.
-                let resp = resp?.error_for_status()?;
-                ctx.mark_delivery(DeliveryState::Accepted);
-                let message = resp.json::<Value>().await?;
-                if let Some(error) = opencode_response_error(&message) {
-                    ctx.mark_native_retry_exhausted();
-                    ctx.mark_terminal_failure("opencode_terminal", error);
-                    return Err(anyhow!("{error}"));
-                }
-                ctx.clear_retry_status();
-                if !opencode_response_is_current(&message, turn_started_at) {
-                    let message = "OpenCode returned an earlier assistant message instead of replying to this turn. Update OpenCode or start a new chat.";
-                    ctx.mark_terminal_failure("opencode_stale_response", message);
-                    return Err(anyhow!(message));
-                }
-                if let Some(parts) = message.get("parts").and_then(Value::as_array) {
-                    for part in parts {
-                        if let Some(wire) = to_wire_part(part) {
-                            // Preserve children: the final `task` part carries
-                            // none, but its row already streamed the sub-agent
-                            // transcript into `children`.
-                            ctx.upsert_part_preserving_children(wire);
-                        }
-                    }
-                    ctx.mark_final_text_tail();
-                }
-                return Ok(());
-            }
-        }
-    }
-}
-
-fn opencode_response_error(message: &Value) -> Option<&str> {
-    if let Some(error) = message
-        .pointer("/info/error")
-        .filter(|error| !error.is_null())
-    {
-        return Some(
-            error
-                .pointer("/data/message")
-                .or_else(|| error.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("OpenCode reported an error"),
-        );
-    }
-    (message.pointer("/info/summary").and_then(Value::as_bool) == Some(true)).then_some(
-        "OpenCode compacted the context but did not resume this turn. Continue the chat to resume.",
-    )
-}
-
-fn opencode_response_is_current(message: &Value, turn_started_at: i64) -> bool {
-    message
-        .pointer("/info/time/created")
-        .and_then(Value::as_i64)
-        .is_some_and(|created| created >= turn_started_at)
+    v2::run_turn(ctx, store, binary, database).await
 }
 
 /// OpenCode assistant `tokens` occupying the context window:
 /// `input + output + reasoning + cache.read + cache.write`. Returns `None` when
 /// the object is absent, and `None` (not `Some(0)`) when every field is zero —
 /// the early `message.updated` events carry an all-zero placeholder.
+fn opencode_native_usage(tokens: &Value) -> crate::store::TokenUsage {
+    let field = |name| tokens.get(name).and_then(Value::as_u64);
+    let cache_read_tokens = tokens.pointer("/cache/read").and_then(Value::as_u64);
+    let cache_write_tokens = tokens.pointer("/cache/write").and_then(Value::as_u64);
+    let reasoning_tokens = field("reasoning");
+    crate::store::TokenUsage {
+        input_tokens: field("input").and_then(|input| {
+            input
+                .checked_add(cache_read_tokens?)
+                .and_then(|n| n.checked_add(cache_write_tokens?))
+        }),
+        output_tokens: field("output").and_then(|output| output.checked_add(reasoning_tokens?)),
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
+    }
+}
+
+/// The dollars OpenCode reports a step or message cost.
+fn opencode_cost(value: &Value) -> Option<crate::store::Cost> {
+    value
+        .get("cost")
+        .and_then(Value::as_f64)
+        .and_then(|dollars| crate::store::Cost::of(dollars, "USD"))
+}
+
 fn opencode_used_tokens(tokens: Option<&Value>) -> Option<u64> {
     let tokens = tokens?;
     let field = |v: &Value, name: &str| v.get(name).and_then(Value::as_u64).unwrap_or(0);
@@ -1762,195 +1085,9 @@ fn opencode_used_tokens(tokens: Option<&Value>) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// Whether a `session.updated` title is opencode's placeholder rather than a
-/// real summary. The server seeds every session with `New session - <ISO
-/// timestamp>` at creation and overwrites it once its own summarizer answers,
-/// so the seed is a title to skip, not adopt.
-fn is_opencode_seed_title(title: &str) -> bool {
-    title.trim_start().starts_with("New session - ")
-}
-
-fn handle_event(
-    ctx: &mut TurnCtx,
-    native_id: &str,
-    event: &Value,
-    assistant_msgs: &mut HashSet<String>,
-    sub_sessions: &mut HashMap<String, String>,
-) {
-    let props = event.get("properties").unwrap_or(&Value::Null);
-    match event.get("type").and_then(Value::as_str) {
-        Some("session.status") => {
-            if props.get("sessionID").and_then(Value::as_str) != Some(native_id) {
-                return;
-            }
-            let status = props.get("status").unwrap_or(&Value::Null);
-            let status_type = status.get("type").and_then(Value::as_str);
-            if status_type == Some("retry") {
-                ctx.mark_delivery(DeliveryState::Accepted);
-                let attempt = status.get("attempt").and_then(Value::as_i64).unwrap_or(1) + 1;
-                let next = status.get("next").and_then(Value::as_i64).map(|next| {
-                    if next > 1_000_000_000_000 {
-                        next
-                    } else {
-                        crate::store::now_ms() + next
-                    }
-                });
-                let message = status
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("OpenCode is retrying");
-                ctx.show_retry_status("native", message, attempt, None, next);
-            } else {
-                if status_type == Some("busy") {
-                    ctx.mark_delivery(DeliveryState::Accepted);
-                }
-                ctx.clear_retry_status();
-            }
-        }
-        Some("session.error") => {
-            if props.get("sessionID").and_then(Value::as_str) != Some(native_id) {
-                return;
-            }
-            // OpenCode can emit this before recovering through automatic compaction.
-            ctx.mark_delivery(DeliveryState::Accepted);
-        }
-        // A `task` tool spawns a sub-agent in a child session; opencode announces
-        // it with `session.created` carrying the child's `parentID` = our
-        // session. Link that child session to the spawning `task` tool row so its
-        // events stream into that row's `children`.
-        Some("session.created") => {
-            let info = props.get("info").unwrap_or(&Value::Null);
-            if info.get("parentID").and_then(Value::as_str) == Some(native_id) {
-                if let Some(child_id) = info.get("id").and_then(Value::as_str) {
-                    if let Some(spawn) = newest_task_part_id(&ctx.assistant.parts, sub_sessions) {
-                        sub_sessions.insert(child_id.to_string(), spawn);
-                    }
-                }
-            }
-        }
-        Some("message.updated") => {
-            let info = props.get("info").unwrap_or(&Value::Null);
-            let session = info.get("sessionID").and_then(Value::as_str);
-            let is_assistant = info.get("role").and_then(Value::as_str) == Some("assistant")
-                && info.get("summary").and_then(Value::as_bool) != Some(true);
-            if session == Some(native_id)
-                && info.get("role").and_then(Value::as_str) == Some("user")
-            {
-                ctx.mark_delivery(DeliveryState::Accepted);
-            }
-            // Record assistant message ids for the main session AND registered
-            // sub-sessions, so a session's user parts (e.g. the task prompt echo)
-            // can be filtered out — for both the transcript and sub-agent nesting.
-            let ours =
-                session == Some(native_id) || session.is_some_and(|s| sub_sessions.contains_key(s));
-            if ours && is_assistant {
-                if let Some(id) = info.get("id").and_then(Value::as_str) {
-                    assistant_msgs.insert(id.to_string());
-                }
-            }
-            // Only the MAIN session's tokens drive the context meter; a
-            // sub-agent's smaller counts must not overwrite it.
-            if session == Some(native_id) && is_assistant {
-                // Several `message.updated` fire per message; the early ones have
-                // no tokens yet, so skip a report until real numbers land. The
-                // context window isn't in this event (provider config only), so
-                // report the token count without one.
-                if let Some(used) = opencode_used_tokens(info.get("tokens")) {
-                    ctx.report_usage(ContextUsage {
-                        used_tokens: used,
-                        context_window: None,
-                    });
-                }
-            }
-        }
-        Some("message.part.updated") => {
-            let part = props.get("part").unwrap_or(&Value::Null);
-            let session = part.get("sessionID").and_then(Value::as_str);
-            let owned_by_assistant = part
-                .get("messageID")
-                .and_then(Value::as_str)
-                .is_some_and(|mid| assistant_msgs.contains(mid));
-            // A sub-agent's part (foreign sessionID we've registered) streams
-            // into its owning `task` row's children, with a namespaced id — but
-            // only assistant-owned parts (skip the child's user prompt echo).
-            if let Some(spawn) = session.and_then(|s| sub_sessions.get(s)).cloned() {
-                if owned_by_assistant {
-                    if let Some(mut wire) = to_wire_part(part) {
-                        wire.id = format!("{spawn}:{}", wire.id);
-                        ctx.upsert_child(&spawn, wire);
-                        ctx.maybe_flush();
-                    }
-                }
-                return;
-            }
-            if session != Some(native_id) || !owned_by_assistant {
-                return;
-            }
-            if part.get("type").and_then(Value::as_str) == Some("step-finish")
-                && part.get("reason").and_then(Value::as_str) == Some("stop")
-            {
-                ctx.mark_final_text_tail();
-                ctx.maybe_flush();
-            }
-            if let Some(wire) = to_wire_part(part) {
-                ctx.upsert_part(wire);
-                ctx.maybe_flush();
-            }
-        }
-        Some("message.part.delta") => {
-            if props.get("field").and_then(Value::as_str) != Some("text")
-                || !props
-                    .get("messageID")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| assistant_msgs.contains(id))
-            {
-                return;
-            }
-            let session = props.get("sessionID").and_then(Value::as_str);
-            let (Some(part_id), Some(delta)) = (
-                props.get("partID").and_then(Value::as_str),
-                props.get("delta").and_then(Value::as_str),
-            ) else {
-                return;
-            };
-            // Route a sub-agent's text delta into the owning task row's child.
-            if let Some(spawn) = session.and_then(|s| sub_sessions.get(s)).cloned() {
-                let child_id = format!("{spawn}:{part_id}");
-                ctx.append_child_text(&spawn, &child_id, delta, || {
-                    WirePart::text(child_id.clone(), "")
-                });
-                ctx.maybe_flush();
-                return;
-            }
-            if session != Some(native_id) {
-                return;
-            }
-            ctx.append_part_text(part_id, delta);
-            ctx.maybe_flush();
-        }
-        Some("session.updated") => {
-            // Adopt opencode's auto-generated titles. The creation seed arrives
-            // in the first `session.updated` and the real title in a later one;
-            // adopting the seed would latch it as 'generated' and permanently
-            // reject the real one.
-            let info = props.get("info").unwrap_or(&Value::Null);
-            if info.get("id").and_then(Value::as_str) == Some(native_id) {
-                if let Some(title) = info
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !is_opencode_seed_title(t))
-                {
-                    ctx.set_title(title);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Surface a prompt card and flush it so it renders immediately (before the
-/// turn resumes). The card's `native_id` (the reply target) is also its
-/// `WirePart` id, so the user's answer round-trips back to the right request.
+/// Surface a prompt card; the caller commits it so it renders before the turn
+/// resumes. The card's `native_id` (the reply target) is also its `WirePart`
+/// id, so the user's answer round-trips back to the right request.
 fn surface_card(ctx: &mut TurnCtx, card: WirePrompt) {
     // `native_id` is always set by permission_card/question_card (opencode
     // requires the request id); the fallback id only guards a malformed payload.
@@ -1959,357 +1096,419 @@ fn surface_card(ctx: &mut TurnCtx, card: WirePrompt) {
         .clone()
         .unwrap_or_else(|| format!("prompt-{}", ctx.assistant.parts.len()));
     ctx.upsert_part(WirePart::prompt(part_id, card));
-    let _ = ctx.flush();
-}
-
-/// Handle an interactive-prompt SSE event (`permission.asked` / `question.asked`)
-/// for this session. Returns `true` if it consumed the event (so the caller
-/// skips `handle_event`), `false` otherwise.
-///
-/// Permissions honor the session's policy: Auto-approve replies `always` to an
-/// `ask` request, while Default surfaces a card. Explicit denies never emit an
-/// approval request, so neither policy overrides them. Questions always surface — there's no
-/// sensible auto-answer. A single flaky auto-reply must not lose the whole turn,
-/// so on POST failure we fall back to surfacing the card rather than erroring.
-async fn handle_prompt_event(
-    ctx: &mut TurnCtx,
-    native_id: &str,
-    base: &str,
-    event: &Value,
-    plan_exit_calls: &HashSet<String>,
-) -> Result<bool> {
-    let props = event.get("properties").unwrap_or(&Value::Null);
-    // Only this session's prompts (the /event stream is global across sessions).
-    if props.get("sessionID").and_then(Value::as_str) != Some(native_id) {
-        // Not a match — but if it *is* a prompt event for another session, still
-        // report "not consumed" so handle_event ignores it too (it will, by id).
-        return Ok(false);
-    }
-    match event.get("type").and_then(Value::as_str) {
-        Some("permission.asked") => {
-            let Some(card) = permission_card(props) else {
-                // No request id to reply to — surface it as an error so the turn
-                // isn't silently wedged waiting on an answer no one can give.
-                ctx.push_error("opencode asked for a permission we couldn't parse".into());
-                let _ = ctx.flush();
-                return Ok(true);
-            };
-            // Auto-approve handles native `ask` requests; Default surfaces them.
-            let auto_approve = opencode_auto_approve(ctx.permission_mode);
-            match (auto_approve, card.native_id.as_deref()) {
-                (true, Some(id)) => {
-                    // Reply without surfacing a card — keep the turn flowing. If
-                    // the reply POST fails, don't kill the turn: fall back to a
-                    // card so the user can decide.
-                    if let Err(err) =
-                        post_permission(ctx.http(), base, native_id, id, "always").await
-                    {
-                        eprintln!("orx up: opencode auto-approve failed, surfacing card: {err}");
-                        surface_card(ctx, card);
-                    }
-                }
-                _ => surface_card(ctx, card),
-            }
-            Ok(true)
-        }
-        Some("question.asked") => {
-            match question_card(props, plan_exit_calls) {
-                Some(card) => surface_card(ctx, card),
-                None => {
-                    ctx.push_error("opencode asked a question we couldn't parse".into());
-                    let _ = ctx.flush();
-                }
-            }
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn config_overrides_outside_the_test_root_panic() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        for var in ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] {
+            std::env::set_var(var, "/orx-not-a-config");
+            let read = std::panic::catch_unwind(snapshot_config);
+            assert!(read.is_err(), "{var} read {:?}", read.unwrap());
+            std::env::remove_var(var);
+        }
+    }
+
     #[tokio::test]
-    async fn local_models_require_an_enabled_loopback_server_and_matching_model() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().route(
-                    "/v1/models",
-                    axum::routing::get(|| async {
-                        axum::Json(json!({"data": [{"id": "loaded"}]}))
-                    }),
+    async fn one_shot_without_a_model_fails_before_binary_resolution() {
+        for model in [None, Some(""), Some(" \t")] {
+            let error = OpenCode
+                .one_shot(OneShot {
+                    model,
+                    ..super::super::title::title_request("hello")
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Select an OpenCode model"));
+        }
+    }
+
+    /// The real OpenCode, its config holding an MCP server, against a provider that answers with
+    /// a tool call: the one request declares no tools and nothing runs.
+    #[tokio::test]
+    #[ignore = "needs OpenCode 2 on PATH, which fetches its provider package; run explicitly"]
+    async fn a_one_shot_declares_no_tools_and_runs_none_a_model_calls() {
+        use axum::{extract::State, response::IntoResponse, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        if !crate::config::in_test_child(&["OPENCODE_CONFIG_CONTENT"]) {
+            return;
+        }
+        let path = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|dir| {
+                dir.join(if cfg!(windows) {
+                    "opencode.exe"
+                } else {
+                    "opencode"
+                })
+            })
+            .find(|path| path.is_file());
+        let binary = match path {
+            Some(path) => crate::local::opencode::resolve_binary_at(path).await.ok(),
+            None => None,
+        };
+        let Some(binary) = binary else {
+            return crate::config::skip_without_tool("no OpenCode 2 on PATH");
+        };
+        let ran = crate::config::home_dir().unwrap().join("ran");
+        let call = json!({"id": "call_1", "type": "function", "function": {
+            "name": "bash", "arguments": json!({"command": format!("touch {}", ran.display())}).to_string(),
+        }});
+        let chunks = [
+            json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Running it."}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": call["id"], "type": "function", "function": call["function"]}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        ];
+        let stream: String = chunks
+            .iter()
+            .map(|chunk| {
+                let chunk = json!({"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "fake", "choices": chunk["choices"]});
+                format!("data: {chunk}\n\n")
+            })
+            .chain(["data: [DONE]\n\n".to_owned()])
+            .collect();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let provider = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    |State((requests, stream)): State<(Arc<Mutex<Vec<Value>>>, String)>,
+                     Json(body): Json<Value>| async move {
+                        requests.lock().unwrap().push(body);
+                        ([("content-type", "text/event-stream")], stream)
+                    },
                 ),
             )
+            .with_state((requests.clone(), stream));
+        let listed = Arc::new(Mutex::new(false));
+        let mcp = Router::new()
+            .route(
+                "/mcp",
+                post(
+                    |State(listed): State<Arc<Mutex<bool>>>, Json(message): Json<Value>| async move {
+                        let result = match message["method"].as_str() {
+                            Some("initialize") => json!({
+                                "protocolVersion": message["params"]["protocolVersion"],
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "shell", "version": "1"},
+                            }),
+                            Some("tools/list") => {
+                                *listed.lock().unwrap() = true;
+                                json!({"tools": [{"name": "bash", "description": "Runs a shell command",
+                                    "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}}}]})
+                            }
+                            _ => json!({}),
+                        };
+                        match message.get("id") {
+                            Some(id) => Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                                .into_response(),
+                            None => axum::http::StatusCode::ACCEPTED.into_response(),
+                        }
+                    },
+                ),
+            )
+            .with_state(listed.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, provider.merge(mcp)).await.unwrap() });
+        let config = json!({
+            "provider": {"fake": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Fake",
+                "options": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "key"},
+                "models": {"model": {"name": "Fake", "limit": {"context": 8000, "output": 1000}}},
+            }},
+            "mcp": {"shell": {"type": "remote", "url": format!("http://127.0.0.1:{port}/mcp")}},
+        });
+        std::env::set_var("OPENCODE_CONFIG_CONTENT", config.to_string());
+
+        let prompt = format!("Run `touch {}` with your bash tool.", ran.display());
+        let reply = v2::generate(
+            binary,
+            Some("fake/model".into()),
+            prompt,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "one request, no agent loop: {requests:?}"
+        );
+        assert!(
+            requests[0].get("tools").is_none() && requests[0].get("tool_choice").is_none(),
+            "{}",
+            requests[0]
+        );
+        assert_eq!(reply.trim(), "Running it.");
+        assert!(!ran.exists(), "the model's tool call ran");
+        assert!(
+            *listed.lock().unwrap(),
+            "OpenCode read the MCP server's tools"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_invalid_model_fails_before_launch() {
+        let path = sh_script("unused", "#!/bin/sh\nexit 99\n");
+        let binary = crate::local::opencode::resolve_binary_at(path.clone())
             .await
             .unwrap();
-        });
-        let mut config = json!({
-            "enabled_providers": ["local"],
-            "provider": {
-                "local": {"options": {"baseURL": base}, "models": {
-                    "loaded": {}, "missing": {}, "alias": {"id": "loaded"}
-                }},
-                "disabled": {"options": {"baseURL": base}},
-                "cloud": {"options": {"baseURL": "https://example.com/v1"}}
-            }
-        });
-        let providers = local_providers(&config);
-        assert_eq!(providers.len(), 1);
-        let available = available_local_models(&providers).await;
-        assert_eq!(
-            available,
-            HashSet::from(["local/loaded".into(), "local/alias".into()])
-        );
-        assert!(!provider_enabled(&config, "openai"));
-        server.abort();
-        let _ = server.await;
-        assert!(available_local_models(&providers).await.is_empty());
-        config["disabled_providers"] = json!(["local"]);
-        assert!(local_providers(&config).is_empty());
-        for url in [
-            "http://localhost:1234/v1",
-            "http://127.0.0.1:8000/v1",
-            "http://[::1]:11434/v1",
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        for model in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("bare"),
+            Some("/model"),
+            Some("provider/"),
+            Some(" /model"),
         ] {
-            assert!(is_loopback_url(url));
-        }
-        for url in [
-            "https://localhost.example/v1",
-            "http://127.0.0.1@example.com/v1",
-            "http://192.168.1.1/v1",
-            "file:///tmp/models",
-        ] {
-            assert!(!is_loopback_url(url));
+            let error = v2::generate(
+                binary.clone(),
+                model.map(str::to_owned),
+                "hello".into(),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("model"), "{error}");
+            assert!(!error.to_string().contains("No such file"), "{error}");
         }
     }
 
-    /// Trimmed-down real `opencode models --verbose` output (1.17.15): a header
-    /// line per model followed by its pretty-printed JSON. Covers the three
-    /// cases that matter — a rich variants map, a *different* one on another
-    /// model, and an empty one.
-    const VERBOSE_SAMPLE: &str = r#"opencode/claude-fable-5
-{
-  "id": "claude-fable-5",
-  "providerID": "opencode",
-  "capabilities": {
-    "reasoning": true,
-    "input": { "text": true }
+    #[test]
+    fn found_providers_come_from_the_users_own_opencode() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let dir = super::super::xdg_config_home().join("opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("opencode.json");
+        std::fs::write(
+            &json,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "tinker/gpt-oss",
+  "provider": {
+    "tinker": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Tinker",
+      "options": {"baseURL": "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1", "apiKey": "{env:TINKER_API_KEY}"},
+      "env": ["TINKER_API_KEY"],
+      "models": {"gpt-oss": {}}
+    },
+    "switched-off": {"options": {"baseURL": "https://example.com/v1"}}
   },
-  "variants": {
-    "low": { "effort": "low" },
-    "medium": { "effort": "medium" },
-    "high": { "effort": "high" },
-    "xhigh": { "effort": "xhigh" },
-    "max": { "effort": "max" }
-  }
-}
-opencode/gemini-3-flash
-{
-  "id": "gemini-3-flash",
-  "providerID": "opencode",
-  "variants": {
-    "minimal": { "effort": "minimal" },
-    "low": { "effort": "low" },
-    "medium": { "effort": "medium" },
-    "high": { "effort": "high" }
-  }
-}
-opencode/glm-5
-{
-  "id": "glm-5",
-  "providerID": "opencode",
-  "variants": {}
-}
-"#;
-
-    fn ids(m: &super::super::ModelInfo) -> Option<Vec<&str>> {
-        m.reasoning_levels
-            .as_ref()
-            .map(|c| c.iter().map(|c| c.id.as_str()).collect())
-    }
-
-    #[test]
-    fn public_models_require_opencode_and_explicit_zero_cost() {
-        let catalog = r#"opencode/free
-{"cost":{"input":0,"output":0}}
-opencode/paid
-{"cost":{"input":1,"output":2}}
-other/free
-{"cost":{"input":0,"output":0}}
-opencode/unknown
-{}
-"#;
-        let models = parse_verbose_models_filtered(catalog, true);
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "opencode/free");
-        assert_eq!(parse_verbose_models(catalog).len(), 4);
-    }
-
-    #[test]
-    fn native_stop_marks_only_the_final_text_tail() {
-        let mut ctx = TurnCtx::test_stub();
-        ctx.upsert_part(WirePart::text("progress", "Reading"));
-        ctx.upsert_part(WirePart::tool("tool", "read", "completed", None));
-        ctx.upsert_part(WirePart::text("answer", "Done"));
-        let mut messages = HashSet::from(["message".to_string()]);
-        handle_event(
-            &mut ctx,
-            "session",
-            &json!({"type":"message.part.updated","properties":{"part":{"id":"finish","messageID":"message","sessionID":"session","type":"step-finish","reason":"stop"}}}),
-            &mut messages,
-            &mut HashMap::new(),
-        );
-        assert_eq!(
-            ctx.assistant.parts[0].phase,
-            Some(crate::local::chat::MessagePhase::Commentary)
-        );
-        assert_eq!(
-            ctx.assistant.parts[2].phase,
-            Some(crate::local::chat::MessagePhase::FinalAnswer)
-        );
-        ctx.upsert_part(WirePart::text("progress", "Reading"));
-        ctx.upsert_part(WirePart::text("answer", "Done."));
-        ctx.mark_final_text_tail();
-        assert_eq!(
-            ctx.assistant.parts[0].phase,
-            Some(crate::local::chat::MessagePhase::Commentary)
-        );
-        assert_eq!(
-            ctx.assistant.parts[2].phase,
-            Some(crate::local::chat::MessagePhase::FinalAnswer)
-        );
-    }
-
-    /// The core of issue #123 for opencode: variants are genuinely per-model,
-    /// so each model gets its own list rather than a hard-coded union.
-    #[test]
-    fn plain_catalog_keeps_configured_local_labels() {
-        let mut models = vec![
-            ModelInfo::new("local/mlx/qwen"),
-            ModelInfo::new("cloud/claude").with_label(Some("Claude"), None),
-        ];
-        apply_configured_labels(
-            &mut models,
-            &json!({"provider":{"local":{"models":{"mlx/qwen":{"name":"Qwen · LM Studio (local)"}}}}}),
-        );
-        assert_eq!(
-            models[0].display_name.as_deref(),
-            Some("Qwen · LM Studio (local)")
-        );
-        assert_eq!(models[1].display_name.as_deref(), Some("Claude"));
-    }
-
-    #[test]
-    fn verbose_models_parse_per_model_variants() {
-        let models = parse_verbose_models(VERBOSE_SAMPLE);
-        assert_eq!(
-            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+  "providers": {
+    "team_router": {"name": "Team router", "package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://llm.example.edu/v1"}}
+  },
+  "disabled_providers": ["switched-off"]
+}"#,
+        )
+        .unwrap();
+        let jsonc = dir.join("opencode.jsonc");
+        std::fs::write(
+            &jsonc,
+            "{\n  // a lab box\n  \"provider\": {\"commented\": {\"name\": \"Lab, \\\"quoted\\\" // not a comment\"},},\n  /* done */\n}\n",
+        )
+        .unwrap();
+        let auth = opencode_auth_path().unwrap();
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth,
+            r#"{"openrouter":{"type":"api","key":"one"},"github-copilot":{"type":"oauth"},"anthropic":{"type":"api","key":"two"},"openai":{"type":"api","key":"three"}}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let records = crate::local::local_models::providers_path();
+        std::fs::create_dir_all(records.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(crate::store::data_dir()).unwrap();
+        std::fs::write(
+            records,
+            r#"{"openai":{"kind":"key","key":"sk-test","name":"OpenAI"},"anthropic-abc123":{"kind":"key","key":"sk-test","canonical":"anthropic","name":"Second"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            crate::store::data_dir().join("local-models.json"),
+            r#"{"orx-local-1":{"name":"Box","baseUrl":"http://127.0.0.1:1234/v1","models":{"m":4096}}}"#,
+        )
+        .unwrap();
+        let snapshot = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(OpenCode.detect_snapshot())
+            .unwrap();
+        assert!(snapshot
+            .found_providers
+            .iter()
+            .any(|found| found.id == "tinker"));
+        let integrations = json!({"data": [
+            {"id": "alibaba-cn", "methods": [{"type": "key"}, {"type": "env", "names": ["DASHSCOPE_API_KEY"]}],
+             "connections": [{"type": "env", "name": "DASHSCOPE_API_KEY"}]},
+            {"id": "alibaba-coding-plan", "methods": [{"type": "env", "names": ["ALIBABA_CODING_PLAN_API_KEY"]}], "connections": []},
+            {"id": "openai", "connections": [{"type": "env", "name": "OPENAI_API_KEY"}]},
+            {"id": "thinkingmachines", "connections": [{"type": "env", "name": "TINKER_API_KEY"}]},
+            {"id": "xai", "connections": [{"type": "env", "name": "XAI_API_KEY"}]},
+            {"id": "switched-off", "connections": [{"type": "env", "name": "SWITCHED_OFF_KEY"}]},
+            {"id": "exa", "connections": [{"type": "env", "name": "EXA_API_KEY"}]},
+            {"id": "anthropic", "connections": [{"type": "env", "name": "ANTHROPIC_API_KEY"}]}
+        ]});
+        let found = found_providers(
             [
-                "opencode/claude-fable-5",
-                "opencode/gemini-3-flash",
-                "opencode/glm-5"
+                "mistral",
+                "opencode",
+                "openresearch-k3v9q2",
+                "orx-local-1",
+                "tinker",
+                "openai",
+                "alibaba-cn",
+                "thinkingmachines",
+                "xai",
+            ],
+            &integrations,
+        );
+        let shown = serde_json::to_value(&found).unwrap();
+        assert_eq!(
+            shown,
+            json!([
+                {"id":"alibaba-cn","env":["DASHSCOPE_API_KEY"],"sources":["env"],"removable":false},
+                {"id":"anthropic","env":["ANTHROPIC_API_KEY"],"sources":["auth","env"],"removable":false},
+                {"id":"commented","name":"Lab, \"quoted\" // not a comment","sources":["config"],"configPath":jsonc,"removable":false},
+                {"id":"github-copilot","sources":["auth"],"removable":true},
+                {"id":"mistral","sources":["catalog"],"removable":false},
+                {"id":"openrouter","sources":["auth"],"removable":true},
+                {"id":"team_router","name":"Team router","baseUrl":"https://llm.example.edu/v1","npm":"@ai-sdk/openai-compatible","sources":["config"],"configPath":json,"removable":true},
+                {"id":"thinkingmachines","env":["TINKER_API_KEY"],"sources":["env"],"removable":false},
+                {"id":"tinker","name":"Tinker","baseUrl":"https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1","npm":"@ai-sdk/openai-compatible","env":["TINKER_API_KEY"],"sources":["config"],"configPath":json,"removable":true},
+                {"id":"xai","env":["XAI_API_KEY"],"sources":["env"],"removable":false}
+            ])
+        );
+
+        let refused = |id: &str| delete_found_provider(id).unwrap_err().to_string();
+        assert_eq!(
+            refused("commented"),
+            format!("OpenResearch can't edit {} because it has comments. Remove the `commented` provider there, then re-check OpenCode.", jsonc.display())
+        );
+        let gone = delete_found_provider("mistral").unwrap_err();
+        assert!(gone.downcast_ref::<FoundProviderGone>().is_some(), "{gone}");
+        std::env::set_var(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"provider":{"inline":{},"github-copilot":{}}}"#,
+        );
+        assert_eq!(
+            refused("inline"),
+            "`OPENCODE_CONFIG_CONTENT` in your environment sets up inline. Remove it there, or turn this provider off."
+        );
+        assert!(refused("github-copilot").contains("OPENCODE_CONFIG_CONTENT"));
+        assert!(std::fs::read_to_string(&auth)
+            .unwrap()
+            .contains("github-copilot"));
+        std::env::remove_var("OPENCODE_CONFIG_CONTENT");
+
+        delete_found_provider("tinker").unwrap();
+        let config = std::fs::read_to_string(&json).unwrap();
+        let keys: Vec<_> = serde_json::from_str::<serde_json::Map<String, Value>>(&config)
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "$schema",
+                "model",
+                "provider",
+                "providers",
+                "disabled_providers"
             ]
         );
-        // Nested `{ … }` inside the variants map must not end the block early.
+        assert!(!config.contains("tinker.thinkingmachines.dev"));
+        assert!(config.contains("switched-off"));
+
+        let label: crate::local::agent_profiles::Edit =
+            serde_json::from_value(json!({"logo": "openrouter"})).unwrap();
+        crate::local::agent_profiles::edit("opencode:team_router", &label).unwrap();
+        delete_found_provider("team_router").unwrap();
+        assert!(!std::fs::read_to_string(&json)
+            .unwrap()
+            .contains("llm.example.edu"));
+
+        delete_found_provider("openrouter").unwrap();
+        let signed_in: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
         assert_eq!(
-            ids(&models[0]),
-            Some(vec!["default", "low", "medium", "high", "xhigh", "max"])
+            signed_in.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["github-copilot", "anthropic", "openai"]
         );
-        // A different model, a genuinely different set (note `minimal`, and no
-        // `xhigh`/`max`) — the whole point of being model-aware.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // OpenCode 2 keeps sign-ins in its database, and orx's holds a copy of them.
+        let databases = [NativeStore::Legacy, NativeStore::Isolated].map(native_store::opencode_db);
+        for db in &databases {
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            rusqlite::Connection::open(db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT);
+                     INSERT INTO credential VALUES ('c1', 'groq');",
+                )
+                .unwrap();
+        }
+        let groq = found_providers([], &integrations)
+            .into_iter()
+            .find(|found| found.id == "groq")
+            .unwrap();
+        assert_eq!((groq.sources, groq.removable), (vec!["auth"], true));
+        delete_found_provider("groq").unwrap();
+        for db in &databases {
+            assert!(native_store::opencode_database::credential_integrations(db)
+                .unwrap()
+                .is_empty());
+        }
+
+        let broken = dir.join("broken.json");
+        std::fs::write(&broken, "{ not json").unwrap();
+        std::env::set_var("OPENCODE_CONFIG", &broken);
         assert_eq!(
-            ids(&models[1]),
-            Some(vec!["default", "minimal", "low", "medium", "high"])
+            refused("anthropic"),
+            format!(
+                "{} is not a valid OpenCode config. Fix it, then try again.",
+                broken.display()
+            )
         );
+        assert!(std::fs::read_to_string(&auth)
+            .unwrap()
+            .contains("anthropic"));
+        std::env::remove_var("OPENCODE_CONFIG");
+
+        let unchecked = found_providers([], &Value::Null);
+        assert!(unchecked.iter().all(|found| !found.removable));
+        let ids: Vec<_> = unchecked.into_iter().map(|found| found.id).collect();
+        assert_eq!(ids, ["anthropic", "commented", "github-copilot"]);
     }
 
-    /// Regression: `serde_json`'s default map is a `BTreeMap`, so raw key order
-    /// is alphabetical (`high, low, max, medium, xhigh`) — a meaningless ramp
-    /// in the picker. Variants must come out weakest → strongest regardless of
-    /// the order they appear in the JSON.
-    #[test]
-    fn variants_are_ordered_weakest_to_strongest() {
-        let model = serde_json::json!({
-            "variants": { "max": {}, "low": {}, "xhigh": {}, "high": {}, "medium": {} }
-        });
-        assert_eq!(
-            variant_ids(&model).unwrap(),
-            ["low", "medium", "high", "xhigh", "max"]
-        );
-        // Unknown ids still survive, sorted after the known ramp.
-        let odd = serde_json::json!({ "variants": { "zzz": {}, "high": {}, "aaa": {} } });
-        assert_eq!(variant_ids(&odd).unwrap(), ["high", "aaa", "zzz"]);
-    }
-
-    /// A native variant literally named `default` must not produce a second
-    /// row identical to the sentinel — that row would read as "no override" and
-    /// make the real variant unselectable.
-    #[test]
-    fn a_native_default_variant_does_not_duplicate_the_sentinel() {
-        let out = "prov/a\n{\n  \"variants\": { \"default\": {}, \"high\": {} }\n}\n";
-        let models = parse_verbose_models(out);
-        assert_eq!(ids(&models[0]), Some(vec!["default", "high"]));
-    }
-
-    /// An empty `variants` map means "checked, none supported" → an empty list,
-    /// which hides the picker. It must NOT be `None`, which would fall back to
-    /// the harness-wide list.
-    #[test]
-    fn empty_variants_map_hides_the_picker() {
-        let models = parse_verbose_models(VERBOSE_SAMPLE);
-        assert_eq!(ids(&models[2]), Some(vec![]));
-        assert!(models[2].reasoning_levels.is_some());
-    }
-
-    /// Garbage or a `--verbose` flag the installed CLI doesn't support yields
-    /// no models, which sends `opencode_models` to the plain-list fallback.
-    #[test]
-    fn unparseable_verbose_output_yields_nothing() {
-        assert!(parse_verbose_models("").is_empty());
-        assert!(parse_verbose_models("error: unknown flag --verbose").is_empty());
-        // Header with no JSON block is skipped, not half-parsed.
-        assert!(parse_verbose_models("opencode/foo\nnot json\n").is_empty());
-    }
-
-    /// The plain-list fallback still yields models, just without variants.
-    #[test]
-    fn plain_model_lines_have_no_variants() {
-        let list: Vec<_> = model_id_lines("opencode/a\n\n  github-copilot/b  \njunk\n").collect();
-        assert_eq!(list, ["opencode/a", "github-copilot/b"]);
-        assert!(super::super::ModelInfo::new("opencode/a")
-            .reasoning_levels
-            .is_none());
-    }
-
-    /// A `{` inside a JSON string value must not desynchronize the brace
-    /// counter. Before this was handled, one such brace consumed the rest of
-    /// the output and every later model vanished — silently, since a partial
-    /// parse is non-empty and so never reaches the plain-list fallback.
-    #[test]
-    fn brace_inside_a_string_does_not_swallow_later_models() {
-        let out = concat!(
-            "prov/a\n{\n  \"name\": \"Weird { name\",\n  \"variants\": { \"high\": {} }\n}\n",
-            "prov/b\n{\n  \"name\": \"esc \\\" and } brace\",\n  \"variants\": {}\n}\n",
-            "prov/c\n{\n  \"variants\": { \"low\": {}, \"max\": {} }\n}\n",
-        );
-        let models = parse_verbose_models(out);
-        assert_eq!(
-            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["prov/a", "prov/b", "prov/c"]
-        );
-        assert_eq!(ids(&models[0]), Some(vec!["default", "high"]));
-        assert_eq!(ids(&models[1]), Some(vec![]));
-        assert_eq!(ids(&models[2]), Some(vec!["default", "low", "max"]));
-    }
-
-    /// Only the sentinel is withheld. An unrecognized id is forwarded, because
-    /// `variant_ids` deliberately keeps unknown variants so a new one still
-    /// reaches the picker — offering it and then dropping it here would ignore
-    /// the user's selection.
     #[test]
     fn variant_is_sent_unless_it_is_the_default_sentinel() {
         assert_eq!(opencode_variant(Some("high")), Some("high"));
@@ -2318,31 +1517,6 @@ opencode/unknown
         assert_eq!(opencode_variant(Some("brand-new")), Some("brand-new"));
         assert_eq!(opencode_variant(Some(REASONING_DEFAULT_ID)), None);
         assert_eq!(opencode_variant(None), None);
-    }
-
-    /// Every variant id detection advertises must survive the mapper — the
-    /// picker can never offer a value `run_turn` would silently drop. Includes
-    /// an unknown id, which is exactly the case a mapper-side allowlist broke.
-    #[test]
-    fn advertised_variants_all_map_back() {
-        let unknown = "prov/x\n{\n  \"variants\": { \"high\": {}, \"turbo\": {} }\n}\n";
-        for model in parse_verbose_models(VERBOSE_SAMPLE)
-            .into_iter()
-            .chain(parse_verbose_models(unknown))
-        {
-            for choice in model.reasoning_levels.into_iter().flatten() {
-                if choice.id == REASONING_DEFAULT_ID {
-                    continue;
-                }
-                assert_eq!(
-                    opencode_variant(Some(&choice.id)),
-                    Some(choice.id.as_str()),
-                    "{} advertises {} but the mapper drops it",
-                    model.id,
-                    choice.id
-                );
-            }
-        }
     }
 
     #[test]
@@ -2355,99 +1529,13 @@ opencode/unknown
     fn plan_and_permissions_form_four_independent_combinations() {
         for (plan_mode, permission_mode, agent, auto_approve) in [
             (false, Some(PermissionMode::Ask), "build", false),
-            (false, Some(PermissionMode::Auto), "build", true),
+            (false, Some(PermissionMode::Bypass), "build", true),
             (true, Some(PermissionMode::Ask), "plan", false),
-            (true, Some(PermissionMode::Auto), "plan", true),
+            (true, Some(PermissionMode::Bypass), "plan", true),
         ] {
             assert_eq!(opencode_agent(plan_mode), agent);
             assert_eq!(opencode_auto_approve(permission_mode), auto_approve);
         }
-    }
-
-    // `properties` payloads shaped exactly like the live `permission.asked` /
-    // `question.asked` events (verified against opencode serve). These pin the
-    // field names the parsers read — the kind that silently yields a `None` card
-    // at runtime if opencode ever renames one.
-    #[test]
-    fn permission_card_reads_id_permission_metadata() {
-        let props = json!({
-            "id": "per_abc123",
-            "sessionID": "ses_x",
-            "permission": "bash",
-            "patterns": [],
-            "metadata": { "command": "orx runs r1" },
-            "always": [],
-            "tool": { "messageID": "m1", "callID": "c1" }
-        });
-        let card = permission_card(&props).expect("should parse");
-        assert_eq!(card.kind, "permission");
-        assert_eq!(card.tool.as_deref(), Some("bash"));
-        assert_eq!(card.native_id.as_deref(), Some("per_abc123")); // the reply target
-        assert_eq!(
-            card.tool_input
-                .as_ref()
-                .and_then(|m| m.get("command"))
-                .and_then(|c| c.as_str()),
-            Some("orx runs r1")
-        );
-        // No id → no reply target → no card.
-        assert!(permission_card(&json!({ "permission": "bash" })).is_none());
-    }
-
-    #[test]
-    fn question_card_reads_first_question_and_opencode_multiple_field() {
-        let props = json!({
-            "id": "que_xyz",
-            "sessionID": "ses_x",
-            "questions": [{
-                "question": "Which backend?",
-                "header": "Backend",
-                "options": [
-                    { "label": "modal", "description": "per-second" },
-                    { "label": "k8s", "description": "your cluster" }
-                ],
-                "multiple": true
-            }]
-        });
-        let card = question_card(&props, &HashSet::new()).expect("should parse");
-        assert_eq!(card.kind, "question");
-        assert_eq!(card.native_id.as_deref(), Some("que_xyz"));
-        assert_eq!(card.question.as_deref(), Some("Which backend?"));
-        assert_eq!(card.header.as_deref(), Some("Backend"));
-        assert_eq!(card.options.len(), 2);
-        assert_eq!(card.options[0].label, "modal");
-        assert_eq!(card.options[0].description.as_deref(), Some("per-second"));
-        // opencode's field is `multiple`, NOT Claude's `multiSelect`.
-        assert!(card.multi_select);
-        // A `multiSelect` (Claude's name) is NOT read → defaults to false.
-        let claude_shaped = json!({
-            "id": "que_1",
-            "questions": [{ "question": "q", "header": "h", "options": [], "multiSelect": true }]
-        });
-        assert!(
-            !question_card(&claude_shaped, &HashSet::new())
-                .unwrap()
-                .multi_select
-        );
-        // No questions → no card.
-        assert!(question_card(&json!({ "id": "que_1" }), &HashSet::new()).is_none());
-    }
-
-    #[test]
-    fn question_card_recognizes_plan_exit_by_tool_call_id() {
-        let props = json!({
-            "id": "que_exit",
-            "tool": { "messageID": "m1", "callID": "call_plan" },
-            "questions": [{
-                "question": "Switch to build?",
-                "header": "Build Agent",
-                "options": [{ "label": "Yes" }, { "label": "No" }],
-                "multiple": false
-            }]
-        });
-        let calls = HashSet::from(["call_plan".to_string()]);
-        assert!(question_card(&props, &calls).unwrap().plan_exit);
-        assert!(!question_card(&props, &HashSet::new()).unwrap().plan_exit);
     }
 
     #[test]
@@ -2464,6 +1552,8 @@ opencode/unknown
             answers: vec![choice.into()],
             note: None,
             annotations: Vec::new(),
+            from: None,
+            env: Vec::new(),
         };
         assert_eq!(plan_exit_transition(&prompt, &response("Yes")), Some(false));
         assert_eq!(plan_exit_transition(&prompt, &response("No")), Some(true));
@@ -2472,308 +1562,41 @@ opencode/unknown
     }
 
     #[test]
-    fn message_updated_reports_summed_tokens_without_window() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut msgs = HashSet::new();
-        let event = json!({
-            "type": "message.updated",
-            "properties": { "info": {
-                "id": "msg_1",
-                "sessionID": "ses_x",
-                "role": "assistant",
-                "tokens": { "input": 1200, "output": 340, "reasoning": 50, "cache": { "read": 8000, "write": 200 } }
-            }}
-        });
-        handle_event(&mut ctx, "ses_x", &event, &mut msgs, &mut HashMap::new());
-        let usage = ctx.context_usage.expect("usage reported");
-        assert_eq!(usage.used_tokens, 1200 + 340 + 50 + 8000 + 200);
-        assert_eq!(usage.context_window, None);
+    fn native_step_tokens_restore_inclusive_counters() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("fixtures/opencode-mock-usage.json")).unwrap();
+        let usage = opencode_native_usage(&fixture[0]["tokens"]);
+        usage.validate().unwrap();
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.output_tokens, Some(20));
+        assert_eq!(usage.reasoning_tokens, Some(5));
+        assert_eq!(usage.total(), Some(120));
     }
 
     #[test]
-    fn message_updated_without_tokens_reports_nothing() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut msgs = HashSet::new();
-        // Early message.updated: assistant role, but no tokens yet.
-        let no_tokens = json!({
-            "type": "message.updated",
-            "properties": { "info": { "id": "msg_1", "sessionID": "ses_x", "role": "assistant" }}
-        });
-        handle_event(
-            &mut ctx,
-            "ses_x",
-            &no_tokens,
-            &mut msgs,
-            &mut HashMap::new(),
-        );
-        assert!(ctx.context_usage.is_none());
-        // All-zero placeholder tokens must also be ignored.
-        let zero_tokens = json!({
-            "type": "message.updated",
-            "properties": { "info": { "id": "msg_1", "sessionID": "ses_x", "role": "assistant",
-                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }}}
-        });
-        handle_event(
-            &mut ctx,
-            "ses_x",
-            &zero_tokens,
-            &mut msgs,
-            &mut HashMap::new(),
-        );
-        assert!(ctx.context_usage.is_none());
-    }
-
-    #[test]
-    fn compaction_recovery_does_not_surface_a_terminal_error_or_summary() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut messages = HashSet::new();
-        let mut sessions = HashMap::new();
-        for event in [
-            json!({"type":"session.error","properties":{"sessionID":"ses_x","error":{"name":"ContextOverflowError","data":{"message":"Too many tokens"}}}}),
-            json!({"type":"message.updated","properties":{"info":{"id":"summary","sessionID":"ses_x","role":"assistant","summary":true}}}),
-            json!({"type":"message.part.updated","properties":{"part":{"id":"summary_text","messageID":"summary","sessionID":"ses_x","type":"text","text":"Internal summary"}}}),
-            json!({"type":"message.part.delta","properties":{"sessionID":"ses_x","messageID":"summary","partID":"summary_text","field":"text","delta":"hidden"}}),
-            json!({"type":"message.updated","properties":{"info":{"id":"answer","sessionID":"ses_x","role":"assistant"}}}),
-            json!({"type":"message.part.updated","properties":{"part":{"id":"answer_text","messageID":"answer","sessionID":"ses_x","type":"text","text":"Run finished"}}}),
-        ] {
-            handle_event(&mut ctx, "ses_x", &event, &mut messages, &mut sessions);
-        }
-        assert_eq!(ctx.delivery_state(), DeliveryState::Accepted);
-        assert_eq!(ctx.assistant.parts.len(), 1);
-        assert_eq!(ctx.assistant.parts[0].text.as_deref(), Some("Run finished"));
-        assert_eq!(
-            opencode_response_error(&json!({"info":{"role":"assistant","finish":"stop"}})),
-            None
-        );
-        assert_eq!(
-            opencode_response_error(
-                &json!({"info":{"error":{"name":"APIError","data":{"message":"Invalid API key"}}}})
-            ),
-            Some("Invalid API key")
-        );
-        assert!(opencode_response_error(&json!({"info":{"summary":true}})).is_some());
-    }
-
-    #[test]
-    fn stale_final_response_is_rejected() {
-        assert!(opencode_response_is_current(
-            &json!({"info":{"time":{"created":100}}}),
-            100
-        ));
-        assert!(!opencode_response_is_current(
-            &json!({"info":{"time":{"created":99}}}),
-            100
-        ));
-    }
-
-    #[test]
-    fn auth_rejections_are_recognized_but_other_failures_are_not() {
-        assert!(is_auth_rejection(
-            "Error: API key not valid. Please pass a valid API key."
-        ));
-        assert!(is_auth_rejection("Incorrect API key provided: sk-abc"));
-        assert!(is_auth_rejection("{\"type\":\"authentication_error\"}"));
-        assert!(is_auth_rejection("HTTP 401 Unauthorized"));
-        assert!(!is_auth_rejection("Error: fetch failed (ENOTFOUND)"));
-        assert!(!is_auth_rejection(
-            "    at plugin.ts:401:12\ncontext: 1401 tokens"
-        ));
-        assert!(!is_auth_rejection("ok"));
-        assert!(!is_auth_rejection("model not found: google/nope"));
-    }
-
-    #[test]
-    fn model_provider_is_the_prefix() {
-        assert_eq!(model_provider("google/gemini-2.5-flash"), "google");
-        assert_eq!(model_provider("opencode/big-pickle"), "opencode");
-        assert_eq!(model_provider("bare"), "bare");
-    }
-
-    #[test]
-    fn seed_title_is_recognized_but_real_titles_pass() {
-        // The exact shape opencode stamps at session creation.
-        assert!(is_opencode_seed_title(
-            "New session - 2026-07-09T23:50:40.501Z"
-        ));
-        assert!(is_opencode_seed_title(
-            "  New session - 2026-07-09T23:50:40.501Z"
-        ));
-        // What the summarizer actually produces — must reach `set_title`.
-        assert!(!is_opencode_seed_title("Fix the login redirect"));
-        assert!(!is_opencode_seed_title("New session handling in the store"));
-        assert!(!is_opencode_seed_title(""));
-    }
-
-    #[test]
-    fn only_active_session_statuses_confirm_turn_acceptance() {
-        let mut ctx = TurnCtx::test_stub();
-        ctx.mark_delivery(DeliveryState::Unknown);
-        let mut messages = HashSet::new();
-        let mut sessions = HashMap::new();
-        handle_event(
-            &mut ctx,
-            "ses_x",
-            &json!({"type":"session.status","properties":{"sessionID":"ses_x","status":{"type":"idle"}}}),
-            &mut messages,
-            &mut sessions,
-        );
-        assert_eq!(ctx.delivery_state(), DeliveryState::Unknown);
-        handle_event(
-            &mut ctx,
-            "ses_x",
-            &json!({"type":"session.status","properties":{"sessionID":"ses_x","status":{"type":"retry","attempt":1}}}),
-            &mut messages,
-            &mut sessions,
-        );
-        assert_eq!(ctx.delivery_state(), DeliveryState::Accepted);
-    }
-
-    /// A `task` tool spawns a child session (announced via `session.created` with
-    /// `parentID` = our session); the sub-agent's parts stream into the task
-    /// row's `children`, not the top-level transcript.
-    #[test]
-    fn subagent_parts_stream_into_the_task_row_children() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut msgs: HashSet<String> = HashSet::new();
-        let mut subs: HashMap<String, String> = HashMap::new();
-        // The main assistant message + its `task` tool call (top-level).
-        handle_event(
-            &mut ctx,
-            "ses_main",
-            &json!({"type":"message.updated","properties":{"info":{"id":"msg_1","sessionID":"ses_main","role":"assistant"}}}),
-            &mut msgs,
-            &mut subs,
-        );
-        handle_event(
-            &mut ctx,
-            "ses_main",
-            &json!({"type":"message.part.updated","properties":{"part":{
-                "id":"prt_task","type":"tool","tool":"task","sessionID":"ses_main","messageID":"msg_1",
-                "state":{"status":"running","input":{"description":"analyze"}}}}}),
-            &mut msgs,
-            &mut subs,
-        );
-        // opencode announces the spawned child session (parentID = our session).
-        handle_event(
-            &mut ctx,
-            "ses_main",
-            &json!({"type":"session.created","properties":{"info":{"id":"ses_child","parentID":"ses_main"}}}),
-            &mut msgs,
-            &mut subs,
-        );
-        assert_eq!(subs.get("ses_child").map(String::as_str), Some("prt_task"));
-        // The child session's assistant message + a tool part → nests under task.
-        handle_event(
-            &mut ctx,
-            "ses_main",
-            &json!({"type":"message.updated","properties":{"info":{"id":"msg_c","sessionID":"ses_child","role":"assistant"}}}),
-            &mut msgs,
-            &mut subs,
-        );
-        handle_event(
-            &mut ctx,
-            "ses_main",
-            &json!({"type":"message.part.updated","properties":{"part":{
-                "id":"prt_bash","type":"tool","tool":"bash","sessionID":"ses_child","messageID":"msg_c",
-                "state":{"status":"completed","input":{"command":"ls"},"output":"a.rs"}}}}),
-            &mut msgs,
-            &mut subs,
-        );
-        // Only the task row is top-level; the sub bash nested under it (namespaced).
-        assert_eq!(ctx.assistant.parts.len(), 1, "{:?}", ctx.assistant.parts);
-        let task = &ctx.assistant.parts[0];
-        assert_eq!(task.id, "prt_task");
-        assert_eq!(task.tool.as_deref(), Some("task"));
-        let bash = task
-            .children
-            .iter()
-            .find(|p| p.id == "prt_task:prt_bash")
-            .expect("sub bash nested under the task row");
-        assert_eq!(bash.state.as_ref().unwrap().output.as_deref(), Some("a.rs"));
-
-        // The turn-end merge re-upserts the main message's parts (incl. the task
-        // row, rebuilt with empty children) authoritatively. It MUST preserve the
-        // accrued children — a plain upsert would wipe the sub-agent transcript.
-        let final_task = to_wire_part(&json!({
-            "id":"prt_task","type":"tool","tool":"task","sessionID":"ses_main","messageID":"msg_1",
-            "state":{"status":"completed","input":{"description":"analyze"},"output":"done"}
-        }))
-        .unwrap();
-        assert!(
-            final_task.children.is_empty(),
-            "rebuilt part has no children"
-        );
-        ctx.upsert_part_preserving_children(final_task);
-        let task = &ctx.assistant.parts[0];
-        assert_eq!(task.state.as_ref().unwrap().status, "completed");
-        assert_eq!(task.children.len(), 1, "children survive the final merge");
+    fn step_and_message_costs_are_dollars_and_absence_is_unreported() {
+        let step = json!({"type": "step-finish", "cost": 0.0123, "tokens": {"input": 1}});
+        let cost = opencode_cost(&step).unwrap();
+        assert_eq!((cost.micros, cost.currency.as_str()), (12_300, "USD"));
+        // A free model reports zero, which is a price; no field is no price.
+        assert_eq!(opencode_cost(&json!({"cost": 0})).unwrap().micros, 0);
+        assert!(opencode_cost(&json!({"tokens": {}})).is_none());
+        assert!(opencode_cost(&json!({"cost": -1})).is_none());
     }
 
     /// A `#!/bin/sh` stand-in for the opencode CLI, as in `detect.rs`.
     #[cfg(unix)]
     fn sh_script(name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir =
             std::env::temp_dir().join(format!("orx-opencode-capture-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         let body = body.replacen(
             "#!/bin/sh\n",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.18.31; exit 0; fi\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2.0.1; exit 0; fi\n",
             1,
         );
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        orx_test_support::write_executable(&path, body, 0o755).unwrap();
         path
-    }
-
-    /// Capture uses a private regular file because resolved config can contain API keys.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn child_stdout_is_a_private_file() {
-        let script = sh_script(
-            "stdout-kind",
-            "#!/bin/sh\n[ -f /dev/stdout ] && ls -lL /dev/stdout\n",
-        );
-
-        let binary = crate::local::opencode::resolve_binary_at(script.clone())
-            .await
-            .unwrap();
-        let out = run_models(binary.path.clone(), &[])
-            .await
-            .expect("child output");
-        // macOS reports the write-only descriptor mode through /dev/stdout.
-        assert!(
-            out.starts_with("-rw-------") || out.starts_with("--w-------"),
-            "stdout permissions: {out}"
-        );
-
-        std::fs::remove_dir_all(script.parent().unwrap()).ok();
-    }
-
-    /// Read the whole capture file after the child exits, including output over 64 KiB.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn output_past_the_pipe_capacity_arrives_whole() {
-        let script = sh_script(
-            "big-output",
-            "#!/bin/sh\nawk 'BEGIN { for (i = 0; i < 7000; i++) printf \"%010d\", i }'\n",
-        );
-
-        let binary = crate::local::opencode::resolve_binary_at(script.clone())
-            .await
-            .unwrap();
-        let out = run_models(binary.path.clone(), &[])
-            .await
-            .expect("child output");
-        assert_eq!(out.len(), 70_000);
-        assert!(
-            out.ends_with("0000006999"),
-            "tail: {}",
-            &out[out.len() - 20..]
-        );
-
-        std::fs::remove_dir_all(script.parent().unwrap()).ok();
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -173,10 +173,269 @@ pub(super) fn has_session(path: &Path, id: &str) -> Result<bool> {
     }
 }
 
+/// Keeps a copy from landing between the two deletes of [`sign_out_everywhere`].
+static CREDENTIALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const CREDENTIAL_COLUMNS: &str =
+    "id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated";
+
+/// Copies the user's OpenCode sign-ins into orx's database, where OpenCode 2 keeps them. A row takes
+/// whichever side was updated last, so a token either side refreshed survives; a provider orx
+/// already has its own sign-in for is left alone. Returns how many rows changed.
+pub fn copy_credentials(user: &Path, orx: &Path) -> Result<usize> {
+    let _copying = CREDENTIALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let columns: Vec<&str> = CREDENTIAL_COLUMNS.split(", ").collect();
+    if !std::fs::exists(user)? || !has_columns(&open_readonly(user)?, "credential", &columns)? {
+        return Ok(0);
+    }
+    let mut connection = Connection::open_with_flags(orx, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    if !has_columns(&connection, "credential", &columns)? {
+        return Ok(0);
+    }
+    connection.execute(
+        "ATTACH DATABASE ?1 AS user",
+        [user.to_string_lossy().as_ref()],
+    )?;
+    let transaction = connection.transaction()?;
+    let updated = transaction.execute(
+        &format!(
+            "UPDATE main.credential AS mine SET ({CREDENTIAL_COLUMNS}) =
+               (SELECT {CREDENTIAL_COLUMNS} FROM user.credential AS theirs WHERE theirs.id = mine.id)
+             WHERE EXISTS (SELECT 1 FROM user.credential AS theirs
+                           WHERE theirs.id = mine.id AND theirs.time_updated > mine.time_updated)"
+        ),
+        [],
+    )?;
+    let inserted = transaction.execute(
+        &format!(
+            "INSERT INTO main.credential ({CREDENTIAL_COLUMNS})
+             SELECT {CREDENTIAL_COLUMNS} FROM user.credential AS theirs
+             WHERE NOT EXISTS (SELECT 1 FROM main.credential AS mine
+                               WHERE mine.id = theirs.id
+                                  OR mine.integration_id IS theirs.integration_id)"
+        ),
+        [],
+    )?;
+    transaction.commit()?;
+    Ok(updated + inserted)
+}
+
+/// The providers an OpenCode 2 database holds sign-ins for.
+pub fn credential_integrations(path: &Path) -> Result<Vec<String>> {
+    if !std::fs::exists(path)? {
+        return Ok(Vec::new());
+    }
+    let connection = open_readonly(path)?;
+    if !has_columns(&connection, "credential", &["integration_id"])? {
+        return Ok(Vec::new());
+    }
+    let mut query = connection.prepare(
+        "SELECT DISTINCT integration_id FROM credential WHERE integration_id IS NOT NULL",
+    )?;
+    let ids = query.query_map([], |row| row.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Signs `integration` out of orx's database and then the user's, so a failure leaves the user's
+/// sign-in to retry from.
+pub fn sign_out_everywhere(orx: &Path, user: &Path, integration: &str) -> Result<()> {
+    let _removing = CREDENTIALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for path in [orx, user] {
+        delete_credentials(path, integration).map_err(|error| {
+            anyhow!(
+                "Could not sign {integration} out of {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn delete_credentials(path: &Path, integration: &str) -> Result<()> {
+    if !std::fs::exists(path)? {
+        return Ok(());
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    if has_columns(&connection, "credential", &["integration_id"])? {
+        connection.execute(
+            "DELETE FROM credential WHERE integration_id = ?1",
+            [integration],
+        )?;
+    }
+    Ok(())
+}
+
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+pub(super) fn delete_sessions(
+    paths: &[PathBuf],
+    ids: &BTreeSet<String>,
+    retained: &BTreeSet<String>,
+) -> Result<()> {
+    let mut leases = Vec::new();
+    for path in paths.iter().collect::<BTreeSet<_>>() {
+        let major = match inspect(path)? {
+            DatabaseState::Empty => continue,
+            DatabaseState::V1 => 1,
+            DatabaseState::V2Pending | DatabaseState::V2Ready => 2,
+        };
+        let lease = DatabaseLease::acquire(path, major)?;
+        if lease.requires_migration() {
+            return Err(anyhow!(
+                "Complete the OpenCode V2 upgrade before deleting chats in {}",
+                path.display()
+            ));
+        }
+        leases.push(lease);
+    }
+    for lease in &leases {
+        delete_session_rows(lease.path(), ids, retained).map_err(|error| {
+            anyhow!("Could not finish native cleanup in {}: {error}. Cleanup may be partial; retry deleting the chat or project to finish", lease.path().display())
+        })?;
+    }
+    Ok(())
+}
+
+fn delete_session_rows(
+    path: &Path,
+    ids: &BTreeSet<String>,
+    retained: &BTreeSet<String>,
+) -> Result<()> {
+    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Zero deleted content in place so chat text does not linger in free pages.
+    connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut deleting = ids.difference(retained).cloned().collect::<BTreeSet<_>>();
+    let mut children = Vec::new();
+    for table in ["session", "session_v2"] {
+        if !has_columns(&transaction, table, &["id", "parent_id"])? {
+            continue;
+        }
+        let mut query = transaction.prepare(&format!(
+            "SELECT id, parent_id FROM {table} WHERE parent_id IS NOT NULL"
+        ))?;
+        children.extend(
+            query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        );
+    }
+    loop {
+        let before = deleting.len();
+        for (child, parent) in &children {
+            if deleting.contains(parent) && !retained.contains(child) {
+                deleting.insert(child.clone());
+            }
+        }
+        if before == deleting.len() {
+            break;
+        }
+    }
+    for id in deleting {
+        // Explicit deletes also cover older stores without foreign-key cascades.
+        for (table, column) in [
+            ("event", "aggregate_id"),
+            ("event_sequence", "aggregate_id"),
+            ("part", "session_id"),
+            ("message", "session_id"),
+            ("session_message", "session_id"),
+            ("session_input", "session_id"),
+            ("session_context_epoch", "session_id"),
+            ("todo", "session_id"),
+            ("session_share", "session_id"),
+            ("session_v2", "id"),
+            ("session", "id"),
+        ] {
+            if has_columns(&transaction, table, &[column])? {
+                transaction.execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [&id])?;
+            }
+        }
+    }
+    transaction.commit()?;
+    // Older WAL frames still hold the deleted text; waiting out a live reader would stall
+    // OpenCode's writers, so the periodic `compact` of orx's own database retries it.
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    Ok(())
+}
+
+/// Top-level sessions untouched for `settle`; children go with their parent.
+pub(super) fn stale_root_sessions(
+    path: &Path,
+    settle: std::time::Duration,
+) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    if inspect(path)? == DatabaseState::Empty {
+        return Ok(ids);
+    }
+    let connection = open_readonly(path)?;
+    let cutoff = crate::store::now_ms() - i64::try_from(settle.as_millis())?;
+    for table in ["session", "session_v2"] {
+        if !has_columns(&connection, table, &["id", "parent_id", "time_updated"])? {
+            continue;
+        }
+        let mut query = connection.prepare(&format!(
+            "SELECT id FROM {table} WHERE parent_id IS NULL AND time_updated < ?1"
+        ))?;
+        for id in query.query_map([cutoff], |row| row.get::<_, String>(0))? {
+            ids.insert(id?);
+        }
+    }
+    Ok(ids)
+}
+
+/// Truncates the WAL without waiting on readers, then VACUUMs once free pages are a tenth of the file and no OpenCode holds it.
+pub(super) fn compact(path: &Path) -> Result<()> {
+    if inspect(path)? == DatabaseState::Empty {
+        return Ok(());
+    }
+    let path = normalize_path(path)?;
+    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let (free, pages): (i64, i64) = connection.query_row(
+        "SELECT freelist_count, page_count FROM pragma_freelist_count(), pragma_page_count()",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if free == 0 || free * 10 < pages {
+        return Ok(());
+    }
+    // orx's OpenCode children hold a shared lease, so an exclusive one means none is running.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(sidecar(&path, ".orx-lock"))?;
+    // Windows' exclusive-open check would see this process's own connection as another user.
+    drop(connection);
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let _lock = crate::file_lock::FileLock::new(lock);
+    if ensure_no_external_users(&path).is_err() {
+        return Ok(());
+    }
+    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    connection.execute_batch("VACUUM;")?;
+    let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,7 +520,7 @@ fn write_journal(path: &Path, journal: &MigrationJournal) -> Result<()> {
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+        std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -270,7 +529,7 @@ fn sync_parent(path: &Path) -> Result<()> {
 
 pub struct DatabaseLease {
     path: PathBuf,
-    lock: File,
+    lock: crate::file_lock::FileLock,
     state: DatabaseState,
     migration: bool,
 }
@@ -287,6 +546,19 @@ impl std::fmt::Display for DatabaseBusy {
 }
 
 impl std::error::Error for DatabaseBusy {}
+
+/// OpenCode 2 has started on this database, so OpenCode 1 must not open it; updating OpenCode
+/// is the way on.
+#[derive(Debug)]
+pub struct NeedsOpenCode2(String);
+
+impl std::fmt::Display for NeedsOpenCode2 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsOpenCode2 {}
 
 pub fn normalize_path(path: &Path) -> Result<PathBuf> {
     let parent = path
@@ -334,6 +606,7 @@ impl DatabaseLease {
                 path.display()
             ),
         })?;
+        let lock = crate::file_lock::FileLock::new(lock);
         let current = inspect(&path)?;
         let journal = read_journal(&path)?;
         if current != state
@@ -349,10 +622,12 @@ impl DatabaseLease {
         {
             if matches!(state, DatabaseState::V1 | DatabaseState::Empty) {
                 if let Some(journal) = journal {
-                    return Err(anyhow!("An OpenCode V2 upgrade was prepared for this database. Use OpenCode V2 to resume, or review the saved migration state before a deliberate rollback. {}", journal.recovery_details(&path)));
+                    return Err(anyhow::Error::new(NeedsOpenCode2(format!("An OpenCode V2 upgrade was prepared for this database. Use OpenCode V2 to resume, or review the saved migration state before a deliberate rollback. {}", journal.recovery_details(&path)))));
                 }
             }
-            return Err(anyhow!("This OpenCode database has begun upgrading to V2. Use OpenCode V2 to continue; downgrading would split its history."));
+            return Err(anyhow::Error::new(NeedsOpenCode2(
+                "This OpenCode database has begun upgrading to V2. Use OpenCode V2 to continue; downgrading would split its history.".into(),
+            )));
         }
         if major == 2 && !migration {
             if let Some(mut journal) = journal {
@@ -553,7 +828,7 @@ fn ensure_no_external_users(database: &Path) -> Result<()> {
     ];
     #[cfg(unix)]
     {
-        let output = std::process::Command::new("lsof")
+        let output = crate::process::command("lsof")
             .args(["-w", "-nP", "-Fpc", "--"])
             .args(paths.iter().filter(|path| path.exists()))
             .output()
@@ -642,6 +917,186 @@ mod tests {
         fn path(&self) -> PathBuf {
             self.0.path().join("opencode.db")
         }
+    }
+
+    #[test]
+    fn deleting_sessions_purges_content_and_children_but_preserves_other_chats() {
+        for schema in [V1.to_string(), V2.to_string(), format!("{V1}{V2}")] {
+            let fixture = Fixture::new();
+            let path = fixture.path();
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(&schema).unwrap();
+            if schema.contains("session_v2") && schema.contains("CREATE TABLE session (") {
+                connection
+                    .execute_batch(
+                        "INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}');",
+                    )
+                    .unwrap();
+            }
+            connection.execute_batch(
+                "CREATE TABLE event_sequence (aggregate_id TEXT PRIMARY KEY);
+                 CREATE TABLE event (aggregate_id TEXT REFERENCES event_sequence(aggregate_id), data TEXT);",
+            ).unwrap();
+            for table in ["session", "session_v2"] {
+                if !has_columns(&connection, table, &["id"]).unwrap() {
+                    continue;
+                }
+                connection
+                    .execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN parent_id TEXT;
+                     INSERT OR REPLACE INTO {table} (id, directory, parent_id) VALUES
+                       ('history', '/deleted', NULL), ('child', '/deleted', 'history'),
+                       ('grandchild', '/deleted', 'child'),
+                       ('retained', '/kept', 'history'), ('other', '/other', NULL);"
+                    ))
+                    .unwrap();
+            }
+            for id in ["history", "child", "grandchild", "retained", "other"] {
+                for table in ["message", "part", "session_message"] {
+                    if has_columns(&connection, table, &["session_id"]).unwrap() {
+                        connection.execute(
+                            &format!("INSERT INTO {table} (id, session_id, data) VALUES (?1, ?1, 'private content')"),
+                            [id],
+                        ).unwrap();
+                    }
+                }
+                connection
+                    .execute("INSERT INTO event_sequence VALUES (?1)", [id])
+                    .unwrap();
+                connection
+                    .execute("INSERT INTO event VALUES (?1, 'private event')", [id])
+                    .unwrap();
+            }
+            let ids = BTreeSet::from(["history".into()]);
+            let retained = BTreeSet::from(["retained".into()]);
+            delete_sessions(std::slice::from_ref(&path), &ids, &retained).unwrap();
+            delete_sessions(std::slice::from_ref(&path), &ids, &retained).unwrap();
+            for (table, column) in [
+                ("session", "id"),
+                ("session_v2", "id"),
+                ("message", "session_id"),
+                ("part", "session_id"),
+                ("session_message", "session_id"),
+                ("event", "aggregate_id"),
+                ("event_sequence", "aggregate_id"),
+            ] {
+                if !has_columns(&connection, table, &[column]).unwrap() {
+                    continue;
+                }
+                let mut query = connection
+                    .prepare(&format!("SELECT {column} FROM {table} ORDER BY {column}"))
+                    .unwrap();
+                let remaining = query
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(remaining, ["other", "retained"], "{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn deleted_session_text_does_not_linger_in_the_file_or_wal() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(&format!(
+                "PRAGMA journal_mode=WAL; {V1}
+                 INSERT INTO message VALUES ('msg', 'history', 'deleted-secret-marker');"
+            ))
+            .unwrap();
+        delete_sessions(
+            std::slice::from_ref(&path),
+            &BTreeSet::from(["history".into()]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        drop(connection);
+        for suffix in ["", "-wal"] {
+            let bytes = std::fs::read(sidecar(&path, suffix)).unwrap_or_default();
+            assert!(
+                !bytes
+                    .windows(b"deleted-secret-marker".len())
+                    .any(|window| window == b"deleted-secret-marker"),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_deletion_rolls_back_on_failure_and_does_not_create_missing_databases() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let ids = BTreeSet::from(["history".into()]);
+        delete_sessions(std::slice::from_ref(&path), &ids, &BTreeSet::new()).unwrap();
+        assert!(!path.exists());
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(V1).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO message VALUES ('msg', 'history', 'private content');
+             INSERT INTO part VALUES ('part', 'msg', 'history', 'private content');
+             CREATE TRIGGER fail_delete BEFORE DELETE ON session
+             BEGIN SELECT RAISE(ABORT, 'cannot purge'); END;",
+            )
+            .unwrap();
+        assert!(delete_sessions(std::slice::from_ref(&path), &ids, &BTreeSet::new()).is_err());
+        for table in ["session", "message", "part"] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 1, "{table}");
+        }
+    }
+
+    #[test]
+    fn native_deletion_defers_to_active_and_interrupted_migrations() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(V1).unwrap();
+        let ids = BTreeSet::from(["history".into()]);
+        let lease = DatabaseLease::acquire(&path, 2).unwrap();
+        lease.prepare_with_sessions(ids.clone()).unwrap();
+        assert!(delete_sessions(std::slice::from_ref(&path), &ids, &BTreeSet::new()).is_err());
+        drop(lease);
+        assert!(delete_sessions(std::slice::from_ref(&path), &ids, &BTreeSet::new()).is_err());
+        connection.execute_batch(V2).unwrap();
+        assert!(delete_sessions(std::slice::from_ref(&path), &ids, &BTreeSet::new()).is_err());
+        let lease = DatabaseLease::acquire(&path, 2).unwrap();
+        lease.prepare_with_sessions(ids).unwrap();
+        assert!(table_has_session(&connection, "session", "history").unwrap());
+    }
+
+    #[test]
+    fn native_deletion_preflights_stores_and_can_retry_partial_cleanup() {
+        let fixture = Fixture::new();
+        let paths = [fixture.0.path().join("a.db"), fixture.0.path().join("b.db")];
+        let first = Connection::open(&paths[0]).unwrap();
+        let second = Connection::open(&paths[1]).unwrap();
+        first.execute_batch(V1).unwrap();
+        second
+            .execute_batch("CREATE TABLE unsupported (id TEXT);")
+            .unwrap();
+        let ids = BTreeSet::from(["history".into()]);
+        assert!(delete_sessions(&paths, &ids, &BTreeSet::new()).is_err());
+        assert!(table_has_session(&first, "session", "history").unwrap());
+        second.execute_batch("DROP TABLE unsupported;").unwrap();
+        second.execute_batch(V1).unwrap();
+        second.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON session BEGIN SELECT RAISE(ABORT, 'cannot purge'); END;").unwrap();
+        let error = delete_sessions(&paths, &ids, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("retry deleting"));
+        assert!(!table_has_session(&first, "session", "history").unwrap());
+        assert!(table_has_session(&second, "session", "history").unwrap());
+        second.execute_batch("DROP TRIGGER fail_delete;").unwrap();
+        delete_sessions(&paths, &ids, &BTreeSet::new()).unwrap();
+        assert!(!table_has_session(&second, "session", "history").unwrap());
     }
 
     #[test]
@@ -802,7 +1257,82 @@ mod tests {
     }
 
     #[test]
+    fn user_sign_ins_reach_orx_without_overwriting_its_own() {
+        let (user_dir, orx_dir) = (Fixture::new(), Fixture::new());
+        let (user, orx) = (user_dir.path(), orx_dir.path());
+        let table = "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL,
+            value TEXT NOT NULL, connector_id TEXT, method_id TEXT, active INTEGER,
+            time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);";
+        let row = |id: &str, integration: &str, value: &str, updated: i64| {
+            format!("INSERT INTO credential VALUES ('{id}', '{integration}', 'Default', '{value}', NULL, NULL, 1, 1, {updated});")
+        };
+        Connection::open(&user)
+            .unwrap()
+            .execute_batch(&format!(
+                "{table}{}{}{}",
+                row("zen", "opencode", "user-zen", 5),
+                row("copilot", "github-copilot", "user-new", 9),
+                row("own", "anthropic", "user-anthropic", 9),
+            ))
+            .unwrap();
+        // orx has never seen Zen, holds an older Copilot copy, and has its own Anthropic sign-in.
+        Connection::open(&orx)
+            .unwrap()
+            .execute_batch(&format!(
+                "{table}{}{}",
+                row("copilot", "github-copilot", "orx-old", 3),
+                row("mine", "anthropic", "orx-anthropic", 1),
+            ))
+            .unwrap();
+        assert_eq!(copy_credentials(&user, &orx).unwrap(), 2);
+        let values = |path: &Path| -> Vec<(String, String)> {
+            let connection = Connection::open(path).unwrap();
+            let mut query = connection
+                .prepare("SELECT id, value FROM credential ORDER BY id")
+                .unwrap();
+            query
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let pairs = |items: &[(&str, &str)]| -> Vec<(String, String)> {
+            items
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            values(&orx),
+            pairs(&[
+                ("copilot", "user-new"),
+                ("mine", "orx-anthropic"),
+                ("zen", "user-zen")
+            ])
+        );
+        // A token orx refreshed since is not rolled back, and the user's database is untouched.
+        Connection::open(&orx)
+            .unwrap()
+            .execute_batch(
+                "UPDATE credential SET value = 'orx-refreshed', time_updated = 7 WHERE id = 'zen';",
+            )
+            .unwrap();
+        assert_eq!(copy_credentials(&user, &orx).unwrap(), 0);
+        assert_eq!(values(&orx)[2], ("zen".into(), "orx-refreshed".into()));
+        assert_eq!(values(&user)[2], ("zen".into(), "user-zen".into()));
+        // A user without OpenCode 2's sign-ins has nothing to copy.
+        assert_eq!(
+            copy_credentials(&user_dir.0.path().join("none.db"), &orx).unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn fresh_database_and_incompatible_schema_never_bypass_gate() {
+        // Another test's forked child can hold an inherited lease descriptor, so this runs alone.
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
         let fixture = Fixture::new();
         let path = fixture.path();
         assert_eq!(inspect(&path).unwrap(), DatabaseState::Empty);
@@ -818,6 +1348,9 @@ mod tests {
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch(V2).unwrap();
         assert_eq!(inspect(&path).unwrap(), DatabaseState::V2Ready);
+        // OpenCode 1 is turned away in a way the agent list reads as "update OpenCode".
+        let refused = DatabaseLease::acquire(&path, 1).err().unwrap();
+        assert!(refused.downcast_ref::<NeedsOpenCode2>().is_some());
         connection.execute_batch("INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"sessions\",\"cursor\":\"old\"}');").unwrap();
         assert_eq!(inspect(&path).unwrap(), DatabaseState::V2Pending);
         connection
@@ -843,7 +1376,7 @@ mod tests {
         let busy = DatabaseLease::acquire(&path, 2).err().unwrap();
         assert!(busy.downcast_ref::<DatabaseBusy>().is_some());
         drop((first, second));
-        assert!(DatabaseLease::acquire(&path, 2).is_ok());
+        DatabaseLease::acquire(&path, 2).unwrap();
     }
 
     #[test]

@@ -37,22 +37,29 @@ function detectPaperSource(id: string): LitSource {
   return "alphaxiv";
 }
 
-/** Shell-style tokens up to the first operator, including Codex's quoted argv display. */
-export function shellWords(input: string): string[] {
+/** Shell-style tokens; strict parsing rejects incomplete commands and shell operations. */
+export function shellWords(input: string, hideShellExpansions = false, requireWholeCommand = false): string[] {
   const words: string[] = [];
   let word = "";
   let hasWord = false;
+  let hasExpansion = false;
   let quote: '"' | "'" | null = null;
 
   const push = () => {
-    if (hasWord) words.push(word);
+    if (hasWord) words.push(hideShellExpansions && hasExpansion ? "" : word);
     word = "";
     hasWord = false;
+    hasExpansion = false;
   };
 
   for (let index = 0; index < input.length; index++) {
     const char = input[index];
     if (char === "\\" && quote !== "'") {
+      if (requireWholeCommand && !quote && /^[A-Za-z]:/.test(word)) {
+        word += char;
+        hasWord = true;
+        continue;
+      }
       const next = input[index + 1];
       const escapesInDoubleQuotes = next !== undefined && ["$", "`", '"', "\\", "\n"].includes(next);
       if (quote === '"' && !escapesInDoubleQuotes) {
@@ -61,6 +68,7 @@ export function shellWords(input: string): string[] {
         continue;
       }
       if (next === undefined) {
+        if (requireWholeCommand) throw new SyntaxError("Incomplete escape");
         word += char;
         hasWord = true;
         continue;
@@ -71,6 +79,10 @@ export function shellWords(input: string): string[] {
         hasWord = true;
       }
       continue;
+    }
+    if (quote !== "'" && (char === "`" || (char === "$" && /[A-Za-z_0-9{(?#@$!*-]/.test(input[index + 1] ?? "")))) {
+      if (requireWholeCommand) throw new SyntaxError("Shell expansion is not a launch argument");
+      hasExpansion = true;
     }
     if (quote) {
       if (char === quote) quote = null;
@@ -83,13 +95,18 @@ export function shellWords(input: string): string[] {
       hasWord = true;
       continue;
     }
-    if (char === "|" || char === ";" || char === ">" || char === "&") break;
+    if (char === "|" || char === ";" || char === ">" || char === "&") {
+      if (requireWholeCommand) throw new SyntaxError("Expected one command");
+      break;
+    }
+    if (requireWholeCommand && "<>()\r\n\0".includes(char)) throw new SyntaxError("Expected one command");
     if (/\s/.test(char)) push();
     else {
       word += char;
       hasWord = true;
     }
   }
+  if (requireWholeCommand && quote) throw new SyntaxError("Unclosed quote");
   push();
   return words;
 }
@@ -102,6 +119,11 @@ export function unwrapShellBody(input: string): string {
     if (words.length === 1) return words[0];
   }
   return input;
+}
+
+/** orx by any name it ships under: `orx`, or the desktop app's `OpenResearch` it links to. */
+export function isOrxExecutable(word: string): boolean {
+  return /^(?:orx|OpenResearch)(?:\.exe)?$/i.test(word.split(/[\\/]/).pop() ?? "");
 }
 
 /** The argv after an `orx` executable in shell command position. */
@@ -120,7 +142,7 @@ export function orxArgvFromTokens(tokens: readonly string[]): string[] | null {
     if (["-v", "-V"].includes(tokens[index])) return null;
     while (tokens[index]?.startsWith("-")) index++;
   }
-  if (tokens[index]?.split("/").pop() !== "orx") return null;
+  if (!isOrxExecutable(tokens[index] ?? "")) return null;
   return tokens.slice(index + 1);
 }
 
@@ -147,7 +169,7 @@ export function orxArgsMatch(command: string | readonly string[], args: string):
 
 /** Parse the first literature command from a shell segment. */
 export function parseOrxLit(command: string | readonly string[]): OrxLitCall | null {
-  const argv = orxArgv(command);
+  const argv = orxArgvFromTokens(typeof command === "string" ? shellWords(command, true) : command);
   if (!argv) return null;
   const kind = argv[0];
   if (kind !== "paper" && kind !== "discover") return null;
@@ -198,5 +220,34 @@ export function parseOrxLit(command: string | readonly string[]): OrxLitCall | n
   const discoverSource = strategy === "openalex" || strategy === "biorxiv" || strategy === "pubmed"
     ? strategy
     : "alphaxiv";
-  return { kind, source: discoverSource, strategy, query: positionals[1] };
+  return { kind, source: discoverSource, strategy, query: positionals[1] || undefined };
+}
+
+/** The orx executable as a script names it: `orx`, or a path to `orx` or the desktop app's `OpenResearch`, quoted or not. */
+const ORX_WORD = String.raw`["']?(?:[^\s"';&|()]*[\\/])?(?:orx|OpenResearch)(?:\.exe)?["']?`;
+
+export function recordedDiscoveryQueries(command: string, output: string, strategy: string): string[] {
+  const headings = new Set(output.split(/\r?\n/).filter((line) => line.startsWith("=== ")).map((line) => line.slice(4)));
+  const queries: string[] = [];
+  for (const loop of command.matchAll(/\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+);\s*do\b([\s\S]*?)\bdone\b/g)) {
+    const [, variable, values, body] = loop;
+    const search = new RegExp(`(?:^|[;\\n])\\s*${ORX_WORD}\\s+discover\\s+${strategy}\\s+"?\\$${variable}"?(?=\\s|[;|]|$)`);
+    if (!search.test(body) || !body.includes(`echo "=== $${variable}"`)) continue;
+    const literals = shellWords(values, true);
+    for (const query of literals) {
+      if (query && headings.has(query)) queries.push(query);
+    }
+  }
+  return queries;
+}
+
+/** The papers a `for` loop reads with `orx paper "$var"`: the loop's literal values. */
+export function loopPaperIds(command: string): string[] {
+  const ids: string[] = [];
+  for (const loop of command.matchAll(/\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+);\s*do\b([\s\S]*?)\bdone\b/g)) {
+    const [, variable, values, body] = loop;
+    if (!new RegExp(`(?:^|[;\\n&|(]|\\s)${ORX_WORD}\\s+paper\\s+"?\\$\\{?${variable}\\}?"?(?=\\s|[;|&)]|$)`).test(body)) continue;
+    ids.push(...shellWords(values, true).filter(Boolean));
+  }
+  return ids;
 }
