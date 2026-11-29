@@ -64,7 +64,7 @@ jobs:
           fi
           git fetch origin "refs/tags/$tag:refs/tags/$tag"
           sha=$(git rev-parse "refs/tags/$tag^{commit}")
-          git merge-base --is-ancestor "$sha" origin/main
+          git merge-base --is-ancestor "$sha" origin/dev
           if [ -n "${expected_sha:-}" ]; then test "$sha" = "$expected_sha"; fi
           version=$(git show "$sha:Cargo.toml" | grep -m1 '^version = ' | sed -E 's/version = "(.*)"/\1/')
           test "$tag" = "v$version"
