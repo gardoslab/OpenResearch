@@ -985,20 +985,7 @@ async fn ssh_run_file(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Upload a content-addressed tar once, then materialize it into this run's
-/// private `repo/` directory. Both the cache write and extraction are safe to
-/// repeat after a client or supervisor restart.
-pub async fn stage_source(
-    target: &SshTarget,
-    run_id: &str,
-    archive: &std::path::Path,
-    digest: &str,
-    container: Option<&ContainerRun>,
-) -> Result<String> {
-    stage_source_under(target, None, run_id, archive, digest, container).await
-}
-
-/// As [`stage_source`], but rooted at `base` — an ABSOLUTE remote directory —
+/// Stage a source archive under `base`, an absolute remote directory
 /// when given. `None` means `$HOME`. Returns the run dir: relative to `$HOME`
 /// for `None`, absolute otherwise.
 ///
@@ -1054,31 +1041,6 @@ pub async fn stage_source_under(
         .await?;
     }
     Ok(dir)
-}
-
-/// One poll of the remote log past `skip` lines. Unlike the streaming backends
-/// this returns promptly (the supervisor loops every ~2s); `idle` is unused.
-pub async fn stream_logs(
-    target: &SshTarget,
-    dir: &str,
-    skip: u64,
-    _idle: Duration,
-    sink: &mut (dyn FnMut(&str) + Send),
-) -> Result<u64> {
-    let cmd = format!(
-        "tail -n +{} {}/log 2>/dev/null || true",
-        skip + 1,
-        remote_path(dir)
-    );
-    let out = ssh_run(target, &cmd, None).await?;
-    let mut seen = skip;
-    // A trailing newline yields a final empty element under split('\n'); use
-    // lines() which ignores it, matching the "one line = one log line" contract.
-    for line in out.lines() {
-        seen += 1;
-        sink(line);
-    }
-    Ok(seen)
 }
 
 /// A negative age (the file is stamped in the remote's future) counts as fresh.

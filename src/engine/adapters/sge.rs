@@ -31,6 +31,7 @@ struct LaunchOptions {
     timeout_secs: u64,
 }
 
+#[derive(Default)]
 struct Tracking {
     gone_polls: u32,
     no_accounting: u32,
@@ -38,19 +39,6 @@ struct Tracking {
     accounting: Option<JoinHandle<Result<Option<sge::AcctRecord>>>>,
     cancel_at: Option<Instant>,
     force_cancel_sent: bool,
-}
-
-impl Default for Tracking {
-    fn default() -> Self {
-        Self {
-            gone_polls: 0,
-            no_accounting: 0,
-            blocked_polls: 0,
-            accounting: None,
-            cancel_at: None,
-            force_cancel_sent: false,
-        }
-    }
 }
 
 /// Lifecycle adapter for SGE runs. Legacy runs keep their old descriptor and job ID;

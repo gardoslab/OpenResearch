@@ -1589,22 +1589,20 @@ mod tests {
         let done = poll(dir_a.clone(), job_a.clone(), &["COMPLETED", "ERROR"]).await;
         assert_eq!(done.stage, "COMPLETED", "message: {:?}", done.message);
 
-        let mut lines = Vec::new();
-        ssh::stream_logs(
+        let log = ssh::ssh_run(
             &login(&host),
-            &dir_a,
-            0,
-            std::time::Duration::from_secs(5),
-            &mut |l: &str| lines.push(l.to_string()),
+            &format!("cat {}/log", ssh::remote_path(&dir_a)),
+            None,
         )
         .await
         .unwrap();
-        assert!(lines.iter().any(|l| l == "hello-from-sge"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "env=1"), "{lines:?}");
+        let lines: Vec<_> = log.lines().collect();
+        assert!(lines.contains(&"hello-from-sge"), "{lines:?}");
+        assert!(lines.contains(&"env=1"), "{lines:?}");
         // Proves the `#!/bin/bash -l` choice: without a login shell SCC users
         // have no `module`, and every modules-based run would break.
         assert!(
-            lines.iter().any(|l| l == "module-ok"),
+            lines.contains(&"module-ok"),
             "the login shell did not provide `module`: {lines:?}"
         );
         // Proves `#$ -wd` took effect rather than defaulting to $HOME: the

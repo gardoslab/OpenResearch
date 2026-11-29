@@ -251,7 +251,7 @@ fn parse_repo_meta(body: &str) -> Result<RepoMeta> {
 /// Repository metadata without `gh`, for users who have not connected GitHub.
 /// Only public repositories are visible this way; anything else reads as missing.
 pub async fn public_repo_meta(owner: &str, repo: &str) -> Result<Option<RepoMeta>> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::remote_client()
         .timeout(Duration::from_secs(10))
         .build()?;
     let response = client

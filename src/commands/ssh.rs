@@ -35,7 +35,7 @@ async fn connect(args: SshConnectArgs) -> Result<()> {
     // this is the one orx path that is allowed to be interactive.
     let cmd_args = ssh::interactive_args(&target)?;
     println!("Connecting to {host} (approve any prompt)\u{2026}");
-    let status = tokio::process::Command::new("ssh")
+    let status = crate::process::tokio_command("ssh")
         .args(cmd_args)
         .status()
         .await
