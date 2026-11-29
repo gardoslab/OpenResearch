@@ -901,14 +901,6 @@ pub struct SlackInboxItem {
 pub struct RunWakeup {
     pub run: StoredRun,
     pub chat_session_id: String,
-    pub state: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunWakeupRegistration {
-    Scheduled,
-    AlreadyPending,
-    AlreadyDelivered,
 }
 
 const CHAT_SUBSCRIPTION_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1873,10 +1865,6 @@ impl Store {
                 allowed_user_ids TEXT,
                 events_json      TEXT NOT NULL DEFAULT '{}'
             );
-            CREATE TABLE IF NOT EXISTS agent_instructions (
-                scope TEXT PRIMARY KEY,
-                body  TEXT NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS slack_digests (
                 project_id  TEXT NOT NULL,
                 kind        TEXT NOT NULL,
@@ -2005,6 +1993,7 @@ impl Store {
             "ALTER TABLE chat_turns ADD COLUMN resume_at INTEGER",
             "ALTER TABLE chat_run_wakeups ADD COLUMN turn_id TEXT",
             "ALTER TABLE chat_run_wakeups ADD COLUMN pre_turn_description TEXT",
+            "ALTER TABLE run_notices ADD COLUMN pre_description TEXT",
             "ALTER TABLE notifications_outbox ADD COLUMN run_id TEXT",
             "ALTER TABLE notifications_outbox ADD COLUMN chat_session_id TEXT",
             "ALTER TABLE slack_digests ADD COLUMN text TEXT",
@@ -3080,101 +3069,28 @@ impl Store {
             == 1)
     }
 
-    /// Record which chat turn a delivered run wake-up landed on, so a later
-    /// step can tell whether that turn's synthesis came from a run outcome
-    /// (and post about it) rather than an ordinary message.
-    pub fn set_run_wakeup_turn_id(
+    /// The runs a finished chat turn reported on, each with its experiment's description as
+    /// of the moment the turn's notice batch was formed. Empty for any other turn.
+    pub fn runs_reported_by_turn(
         &self,
-        run_id: &str,
-        chat_session_id: &str,
+        session_id: &str,
         turn_id: &str,
-    ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE chat_run_wakeups SET turn_id = ?3
-             WHERE run_id = ?1 AND chat_session_id = ?2",
-            params![run_id, chat_session_id, turn_id],
-        )?;
-        Ok(())
-    }
-
-    /// The chat turn a delivered run wake-up landed on, if recorded.
-    #[allow(dead_code)] // Forward lookup; the Slack run-outcome hook (T6) needs the reverse (see `run_wakeup_by_turn_id`).
-    pub fn run_wakeup_turn_id(
-        &self,
-        run_id: &str,
-        chat_session_id: &str,
-    ) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT turn_id FROM chat_run_wakeups WHERE run_id = ?1 AND chat_session_id = ?2",
-                params![run_id, chat_session_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten())
-    }
-
-    /// The wake-up row a chat turn landed on, if that turn was in fact a
-    /// delivered run wake-up — the reverse of `run_wakeup_turn_id`. The
-    /// Slack run-outcome hook only has a `turn_id` in hand at turn
-    /// completion, so it needs this direction.
-    pub fn run_wakeup_by_turn_id(&self, turn_id: &str) -> Result<Option<RunWakeup>> {
+    ) -> Result<Vec<(StoredRun, Option<String>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT r.id, r.experiment_id, r.project_id, r.status, r.backend_json, r.command,
-                    r.created_at, r.updated_at, r.ended_at, r.exit_code,
+            "SELECT DISTINCT r.id, r.experiment_id, r.project_id, r.status, r.backend_json,
+                    r.command, r.created_at, r.updated_at, r.ended_at, r.exit_code,
                     r.commit_sha, r.result_markdown, r.cancel_requested, r.chat_session_id,
-                    w.chat_session_id, w.state
-             FROM chat_run_wakeups w
-             JOIN runs r ON r.id = w.run_id
-             WHERE w.turn_id = ?1",
+                    n.pre_description
+             FROM chat_turns t
+             JOIN run_notices n ON n.chat_session_id = t.session_id
+                               AND n.client_turn_id = t.client_turn_id
+             JOIN runs r ON r.id = n.run_id
+             WHERE t.session_id = ?1 AND t.id = ?2 AND n.kind = ?3 AND n.retired_at IS NULL",
         )?;
-        Ok(stmt
-            .query_row(params![turn_id], |row| {
-                Ok(RunWakeup {
-                    run: row_to_run(row)?,
-                    chat_session_id: row.get(14)?,
-                    state: row.get(15)?,
-                })
-            })
-            .optional()?)
-    }
-
-    /// Snapshot the experiment's description at the moment a wake-up is
-    /// delivered, so the Slack run-outcome hook can tell at turn completion
-    /// whether the agent changed it during the turn. `None` clears back to
-    /// no snapshot (an experiment with no description set).
-    pub fn set_run_wakeup_pre_turn_description(
-        &self,
-        run_id: &str,
-        chat_session_id: &str,
-        description: Option<&str>,
-    ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE chat_run_wakeups SET pre_turn_description = ?3
-             WHERE run_id = ?1 AND chat_session_id = ?2",
-            params![run_id, chat_session_id, description],
-        )?;
-        Ok(())
-    }
-
-    /// The experiment description snapshotted when this wake-up was
-    /// delivered, if any.
-    pub fn run_wakeup_pre_turn_description(
-        &self,
-        run_id: &str,
-        chat_session_id: &str,
-    ) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT pre_turn_description FROM chat_run_wakeups
-                 WHERE run_id = ?1 AND chat_session_id = ?2",
-                params![run_id, chat_session_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten())
+        let rows = stmt.query_map(params![session_id, turn_id, TERMINAL], |row| {
+            Ok((row_to_run(row)?, row.get(14)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     /// Queue a notification (e.g. a Slack message) for delivery by whatever
@@ -8725,6 +8641,17 @@ impl Store {
                     ),
                     params![chat_session_id, id, is_flag],
                 )?;
+                if !is_flag {
+                    // The Slack run-outcome message says whether the turn changed the description.
+                    tx.execute(
+                        "UPDATE run_notices SET pre_description = (
+                             SELECT e.description FROM runs r
+                             JOIN local_experiments e ON e.id = r.experiment_id
+                             WHERE r.id = run_notices.run_id)
+                         WHERE chat_session_id = ?1 AND client_turn_id = ?2",
+                        params![chat_session_id, id],
+                    )?;
+                }
                 id
             }
         };
@@ -17785,9 +17712,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn run_wakeup_turn_id_round_trips_once_a_wakeup_row_exists() {
+    fn a_finished_turn_reports_the_runs_whose_notices_it_carried() {
         let dir =
-            std::env::temp_dir().join(format!("orx-store-wakeup-turn-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("orx-store-turn-runs-{}", uuid::Uuid::new_v4()));
         let store = Store::open_at(dir.clone()).unwrap();
         store
             .create_chat_session(&chat_session_fixture("chat_A"))
@@ -17795,88 +17722,28 @@ pub(crate) mod tests {
         store
             .upsert_run(&run_fixture("run_1", "done", Some("chat_A")))
             .unwrap();
-        store.register_run_wakeup("run_1", "chat_A").unwrap();
-
-        assert_eq!(store.run_wakeup_turn_id("run_1", "chat_A").unwrap(), None);
-        store
-            .set_run_wakeup_turn_id("run_1", "chat_A", "turn_xyz")
-            .unwrap();
-        assert_eq!(
-            store
-                .run_wakeup_turn_id("run_1", "chat_A")
-                .unwrap()
-                .as_deref(),
-            Some("turn_xyz")
-        );
-
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn run_wakeup_by_turn_id_finds_the_wakeup_a_turn_landed_on() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-wakeup-by-turn-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_1", "done", Some("chat_A")))
-            .unwrap();
-        store.register_run_wakeup("run_1", "chat_A").unwrap();
-
-        assert!(store.run_wakeup_by_turn_id("turn_xyz").unwrap().is_none());
-
-        store
-            .set_run_wakeup_turn_id("run_1", "chat_A", "turn_xyz")
-            .unwrap();
-        let wakeup = store
-            .run_wakeup_by_turn_id("turn_xyz")
-            .unwrap()
-            .expect("wakeup found by its turn id");
-        assert_eq!(wakeup.run.id, "run_1");
-        assert_eq!(wakeup.chat_session_id, "chat_A");
-
-        // An unrelated turn id still finds nothing.
         assert!(store
-            .run_wakeup_by_turn_id("turn_unrelated")
+            .insert_run_notice("run_1", "chat_A", TERMINAL, TERMINAL, "ended", 1)
+            .unwrap());
+        let batch = store.run_notice_batch("chat_A").unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO chat_turns (id, session_id, assistant_message_id, client_turn_id,
+                 request_hash, prepared_input, settings_json, state, delivery_state, created_at, updated_at)
+                 VALUES ('turn_1', 'chat_A', 'a1', ?1, 'hash', 'p', '{}', 'completed', 'accepted', 1, 1)",
+                [&batch[0].client_turn_id],
+            )
+            .unwrap();
+
+        let runs = store.runs_reported_by_turn("chat_A", "turn_1").unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0.id, "run_1");
+        // An ordinary turn carried no run notices.
+        assert!(store
+            .runs_reported_by_turn("chat_A", "turn_other")
             .unwrap()
-            .is_none());
-
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn run_wakeup_pre_turn_description_round_trips() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-wakeup-predesc-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_1", "done", Some("chat_A")))
-            .unwrap();
-        store.register_run_wakeup("run_1", "chat_A").unwrap();
-
-        assert_eq!(
-            store
-                .run_wakeup_pre_turn_description("run_1", "chat_A")
-                .unwrap(),
-            None
-        );
-        store
-            .set_run_wakeup_pre_turn_description("run_1", "chat_A", Some("before the turn"))
-            .unwrap();
-        assert_eq!(
-            store
-                .run_wakeup_pre_turn_description("run_1", "chat_A")
-                .unwrap()
-                .as_deref(),
-            Some("before the turn")
-        );
+            .is_empty());
 
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

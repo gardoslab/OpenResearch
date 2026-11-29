@@ -451,6 +451,47 @@ impl Engine {
         Ok(())
     }
 
+    /// The fork's Slack "run stalled" message, posted when the engine loses the
+    /// run's host. The outbox rate-limits a run's repeats, and a project that
+    /// turned the event off gets nothing (`enqueue_run_stalled` checks).
+    fn enqueue_stalled_notice(&self, run_id: &str, contact: &Contact) {
+        let reason = match contact {
+            Contact::Unreachable { cause, .. } => {
+                format!("The run's host stopped answering: {cause}")
+            }
+            Contact::NeedsAuth { cause, .. } => {
+                format!("The run's host needs you to sign in again: {cause}")
+            }
+            _ => return,
+        };
+        let store = self.store();
+        let Ok(Some(run)) = store.get_run(run_id) else {
+            return;
+        };
+        let (Ok(Some(project)), Ok(Some(experiment))) = (
+            store.get_local_project(&run.project_id),
+            store.get_local_experiment(&run.experiment_id),
+        ) else {
+            return;
+        };
+        let Ok(descriptor) = crate::jobs::BackendDescriptor::parse(&run.backend_json) else {
+            return;
+        };
+        if let Err(error) = crate::notify_events::enqueue_run_stalled(
+            &store,
+            &project,
+            &experiment,
+            &run,
+            &descriptor,
+            &reason,
+        ) {
+            eprintln!(
+                "orx: could not queue the stalled-run Slack notice for {}: {error}",
+                run.id
+            );
+        }
+    }
+
     /// Writes a change and its notices in one transaction, then publishes it.
     pub(super) fn commit(
         &self,
@@ -667,6 +708,9 @@ impl Engine {
                 memory.verifying.remove(run_id);
                 memory.locks.release(run_id);
             }
+        }
+        if lost_contact {
+            self.enqueue_stalled_notice(run_id, &contact);
         }
         if changed {
             self.bus.publish(RunEvent::Changed {

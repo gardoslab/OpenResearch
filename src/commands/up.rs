@@ -154,6 +154,9 @@ pub async fn run(args: UpArgs) -> Result<()> {
             })?,
     };
     let actual_port = listener.local_addr()?.port();
+    // So `notify_events`'s Slack deep links can name this dashboard from any
+    // launcher or chat-turn call site without the port being threaded through.
+    crate::notify_events::set_up_port(actual_port);
     // Kept agents call the port and bearer in their environment, so only their own lineage reaches them.
     let inherited = inherited.filter(|lineage| lineage.port == actual_port);
     let reachable = inherited.is_some();

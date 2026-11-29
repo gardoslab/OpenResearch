@@ -141,7 +141,45 @@ impl Engine {
         })?;
         #[cfg(all(test, unix))]
         super::runtime::chaos::crash_point("engine_handle");
+        self.enqueue_job_submitted(run_id);
         self.deliver_cancel(backend, run_id).await
+    }
+
+    /// The fork's Slack "a run was submitted" message, once per run. The row
+    /// now holds its final backend descriptor, which is the job id the message
+    /// shows; `enqueue_job_submitted` itself checks the event and the project.
+    fn enqueue_job_submitted(&self, run_id: &str) {
+        let store = self.store();
+        if !matches!(
+            store.last_run_notification_at("job_submitted", run_id),
+            Ok(None)
+        ) {
+            return;
+        }
+        let Ok(Some(run)) = store.get_run(run_id) else {
+            return;
+        };
+        let (Ok(Some(project)), Ok(Some(experiment))) = (
+            store.get_local_project(&run.project_id),
+            store.get_local_experiment(&run.experiment_id),
+        ) else {
+            return;
+        };
+        let Ok(descriptor) = crate::jobs::BackendDescriptor::parse(&run.backend_json) else {
+            return;
+        };
+        if let Err(error) = crate::notify_events::enqueue_job_submitted(
+            &store,
+            &project,
+            &experiment,
+            &run,
+            &descriptor,
+        ) {
+            eprintln!(
+                "orx: could not queue the launched-run Slack notice for {}: {error}",
+                run.id
+            );
+        }
     }
 
     /// §2 recovery a–c for a submitting run, or an abandoned one that never got a handle.

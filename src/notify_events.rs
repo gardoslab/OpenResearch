@@ -426,25 +426,17 @@ pub fn enqueue_slack_reply(
 mod tests {
     use super::*;
 
-    /// Points `config_dir()` at a fresh temp directory for the duration of
-    /// `f`, serialized through `telemetry::XDG_CONFIG_HOME_TEST_LOCK` — see
-    /// that static's doc comment: both `slack_webhook_url()` and
-    /// `slack_event_settings()` bottom out in `config_dir()`, so any test
-    /// that touches them must hold this lock, not a module-local one.
+    /// Runs `f` with no Slack webhook saved, serialized through
+    /// `telemetry::XDG_CONFIG_HOME_TEST_LOCK`: under test every test in the
+    /// process shares one config directory, so a test that saves a webhook
+    /// would otherwise leak it into the tests that expect none.
     fn with_isolated_config_dir<T>(f: impl FnOnce() -> T) -> T {
         let _lock = crate::telemetry::XDG_CONFIG_HOME_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let saved = std::env::var("XDG_CONFIG_HOME").ok();
-        let dir =
-            std::env::temp_dir().join(format!("orx-notify-events-config-{}", uuid::Uuid::new_v4()));
-        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        crate::config::clear_slack_webhook_url().unwrap();
         let result = f();
-        match saved {
-            Some(val) => std::env::set_var("XDG_CONFIG_HOME", val),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        crate::config::clear_slack_webhook_url().unwrap();
         result
     }
 
@@ -586,7 +578,6 @@ mod tests {
             let wakeup = RunWakeup {
                 run: r,
                 chat_session_id: "chat_A".into(),
-                state: "delivered".into(),
             };
             enqueue_run_synthesized(
                 &store,
@@ -615,7 +606,6 @@ mod tests {
             let wakeup = RunWakeup {
                 run: r,
                 chat_session_id: "chat_A".into(),
-                state: "delivered".into(),
             };
             enqueue_run_synthesized(
                 &store,
