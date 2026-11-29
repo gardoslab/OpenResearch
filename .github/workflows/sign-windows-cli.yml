@@ -6,6 +6,10 @@ on:
       plan:
         required: true
         type: string
+      skip-signing:
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -20,7 +24,7 @@ jobs:
 
   sign:
     needs: check
-    if: ${{ !fromJson(inputs.plan).announcement_tag_is_implicit }}
+    if: ${{ !fromJson(inputs.plan).announcement_tag_is_implicit && !inputs.skip-signing }}
     runs-on: windows-latest
     timeout-minutes: 20
     environment: release-signing

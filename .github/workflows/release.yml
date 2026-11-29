@@ -49,6 +49,11 @@ on:
         description: Merged main commit to release (defaults to this workflow revision)
         required: false
         type: string
+      skip-signing:
+        description: Publish macOS and Windows binaries unsigned (this fork has no signing credentials)
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   # Run 'dist plan' (or host) to determine what tasks we need to do
@@ -254,6 +259,7 @@ jobs:
     uses: ./.github/workflows/sign-macos-cli.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
+      skip-signing: ${{ inputs.skip-signing }}
     secrets: inherit # zizmor: ignore[secrets-inherit] sign-macos-cli reads the macOS signing secrets
 
   custom-sign-windows-cli:
@@ -266,6 +272,7 @@ jobs:
     uses: ./.github/workflows/sign-windows-cli.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
+      skip-signing: ${{ inputs.skip-signing }}
 
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
