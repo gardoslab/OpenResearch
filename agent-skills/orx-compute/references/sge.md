@@ -48,8 +48,8 @@ A launch takes each value from the first of these that sets it:
 | Layer | Where it lives | Who changes it |
 |---|---|---|
 | 1. Command line | `--host`, `--flavor`, `--timeout` on `orx exp run` | the launch |
-| 2. **This project's defaults** | Project settings → Grid Engine | the user, in the app |
-| 3. **Machine-wide defaults** | `$XDG_CONFIG_HOME/openresearch/sge.json`; Settings → Compute → Sun Grid Engine; `orx compute configure sge` | the user; every project follows them |
+| 2. **This project's defaults** | saved with the project; shown as `projectOverrides` below | the user, in the app's project settings |
+| 3. **Machine-wide defaults** | `$XDG_CONFIG_HOME/openresearch/sge.json`, written by `orx compute configure sge` or the app | the user; every project follows them |
 | 4. Built-in | 1×L40S, 16 cores (`-pe omp 16`), 12h (`-l h_rt=12:00:00`), `-P herbdl`, `workDir` `/projectnb/herbdl/workspaces/herb` | orx |
 
 A project sets any of `workDir`, `sccProject`, `pe`, `slots`, `timeLimit`, `gpus`
@@ -76,7 +76,7 @@ orx compute show sge --json     # run from the project's chat or folder
 
 Do not use `orx compute configure sge` to give one project different values: it
 rewrites the machine-wide defaults for every project. The user sets
-per-project values in Project settings; tell them which field to change.
+per-project values in the app's project settings; tell them which field to change.
 
 Run dirs and the source cache live under an absolute `workDir` (the effective
 one, plus a per-user leaf), **not `$HOME`** — SCC home directories are quota'd at
