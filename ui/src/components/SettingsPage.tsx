@@ -6294,17 +6294,32 @@ const SLURM_FIELDS = [
   { key: "qos", label: m.settings_slurm_qos },
 ] as const;
 
+const SGE_TEXT_FIELDS = [
+  { key: "workDir", label: m.settings_page_work_dir },
+  { key: "sccProject", label: m.settings_page_scc_project },
+  { key: "pe", label: m.settings_page_parallel_environment },
+  { key: "timeLimit", label: m.settings_page_time_limit },
+  { key: "gpuType", label: m.settings_page_gpu_type },
+] as const;
+const SGE_COUNT_FIELDS = [
+  { key: "slots", label: m.settings_page_cores },
+  { key: "gpus", label: m.settings_page_gpus },
+] as const;
+
 /**
- * The project's own `#SBATCH` defaults and Kubernetes namespace, shown once its runs go
+ * The project's own `#SBATCH` defaults, Grid Engine defaults and Kubernetes namespace, shown once its runs go
  * to that backend, or while it still holds values for one.
  */
 function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeSettings; settings: ProjectSettings; save: (edit: ProjectSettingsEdit) => void }) {
-  const { getK8sSettingsQuery, getSlurmSettingsQuery } = useWorkspace().queries;
+  const { getK8sSettingsQuery, getSgeSettingsQuery, getSlurmSettingsQuery } = useWorkspace().queries;
   const own = settings.slurm ?? {};
+  const ownSge = settings.sge ?? {};
   const backend = (compute.projectDefault ?? machineDefault(compute)).backend;
   const showSlurm = backend === "slurm" || Object.keys(own).length > 0;
+  const showSge = backend === "sge" || Object.keys(ownSge).length > 0;
   const showK8s = backend === "k8s" || settings.k8sNamespace !== undefined;
   const slurm = useQuery({ ...getSlurmSettingsQuery(), enabled: showSlurm });
+  const sge = useQuery({ ...getSgeSettingsQuery(), enabled: showSge });
   const k8s = useQuery({ ...getK8sSettingsQuery(), enabled: showK8s });
 
   const machineSlurm = SLURM_FIELDS.flatMap(({ key, label }) => slurm.data?.[key] ? [`${label()} ${slurm.data[key]}`] : []);
@@ -6325,6 +6340,42 @@ function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeS
                 value={own[key] ?? ""}
                 placeholder={slurm.data?.[key] ?? m.settings_page_cluster_default()}
                 onCommit={(value) => save({ slurm: { ...own, [key]: value || undefined } })}
+              />
+            ))}
+          </div>
+        </ProjectSettingRow>
+      )}
+      {showSge && sge.data && (
+        <ProjectSettingRow
+          title={TARGET_LABELS.sge()}
+          own={Object.keys(ownSge).length > 0}
+          defaultValue={m.settings_page_cluster_default()}
+          onReset={() => save({ sge: {} })}
+        >
+          <div className="flex w-72 max-w-full flex-col gap-2">
+            {SGE_TEXT_FIELDS.map(({ key, label }) => (
+              <DefaultedInput
+                key={key}
+                label={label()}
+                value={ownSge[key] ?? ""}
+                placeholder={sge.data[key] ?? m.settings_page_cluster_default()}
+                onCommit={(value) => save({ sge: { ...ownSge, [key]: value || undefined } })}
+              />
+            ))}
+            {SGE_COUNT_FIELDS.map(({ key, label }) => (
+              <DefaultedInput
+                key={key}
+                label={label()}
+                value={ownSge[key]?.toString() ?? ""}
+                placeholder={sge.data[key]?.toString() ?? m.settings_page_cluster_default()}
+                onCommit={(value) => {
+                  const count = parseSgeCount(value);
+                  if (count === "invalid") {
+                    showAlert(m.settings_page_counts_must_be_whole_numbers(), "error");
+                    return;
+                  }
+                  save({ sge: { ...ownSge, [key]: count ?? undefined } });
+                }}
               />
             ))}
           </div>

@@ -40,9 +40,14 @@ Use `--help` on each command for flags. Supplied fields change; omitted fields
 stay unchanged. `--clear <field>` explicitly removes a setting. Backend configuration
 is machine-wide; the default target is per project, and a project without its
 own follows the machine's (`status` reports both as `projectDefault` and
-`configuredDefaultBackend`). A project can also bill its own Slurm account,
-partition and QoS and use its own Kubernetes namespace (`projectSlurm`,
-`projectK8sNamespace`); the user sets those in Project settings. Change the machine's only when the user asks for
+`configuredDefaultBackend`). A project can also set its own Slurm account,
+partition and QoS (`projectSlurm`), Grid Engine job defaults (`projectSge`) and
+Kubernetes namespace (`projectK8sNamespace`); the user sets those in Project
+settings, and each one a project leaves unset follows the machine-wide value.
+`orx compute show <backend>` prints the machine-wide values; for Slurm and Kubernetes
+read the `project…` fields of `status` for the project's own, and for Grid Engine
+read `effective` in `show sge`. Never quote a machine-wide value as what a project's run will use
+without checking for an override. Change the machine's only when the user asks for
 every project. `status` is a configuration summary, not proof of connectivity. `test` returns `ready` and
 exits nonzero when prerequisites fail. Its checks do not launch training jobs.
 Modal checks the local SDK and credential presence; it does not verify token

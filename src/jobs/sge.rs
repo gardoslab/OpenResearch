@@ -111,6 +111,20 @@ pub struct SgeSettings {
     pub extra_l: Option<Vec<String>>,
 }
 
+impl SgeSettings {
+    /// The machine's settings with each value the project sets for itself laid over them.
+    pub fn with_project(mut self, own: crate::store::SgeDefaults) -> Self {
+        self.work_dir = own.work_dir.or(self.work_dir);
+        self.scc_project = own.scc_project.or(self.scc_project);
+        self.pe = own.pe.or(self.pe);
+        self.slots = own.slots.or(self.slots);
+        self.time_limit = own.time_limit.or(self.time_limit);
+        self.gpus = own.gpus.or(self.gpus);
+        self.gpu_type = own.gpu_type.or(self.gpu_type);
+        self
+    }
+}
+
 /// Every default in one place so the CLI, the API handler and the Settings card
 /// cannot drift. Unlike Slurm — where omitting `--flavor` means CPU-only — the
 /// SGE default job shape includes a GPU, so `--flavor cpu` is the way to ask
