@@ -11,8 +11,8 @@ orx exp run <expId> --backend sge --host scc1 --flavor A100:2 --timeout 8h
 orx exp run <expId> --backend sge --flavor cpu
 ```
 
-- `--host` is an alias from `~/.ssh/config`; omit it when an SGE default host
-  is configured.
+- `--host` is an alias from `~/.ssh/config`; omit it when a machine-wide SGE
+  default host is configured (the host has no per-project setting).
 - There is no image flag. The cluster environment — modules, conda, and the
   login profile — is used as-is. Jobs run under a login shell.
 - `orx up` records scheduler status and logs while it runs; there is no
@@ -25,9 +25,9 @@ Unlike Slurm, omitting `--flavor` still requests a GPU.
 
 | Form | Meaning |
 |---|---|
-| omitted | the settings default (1 GPU) |
+| omitted | the effective default: this project's `gpus` and `gpuType`, else the machine-wide ones (built-in: 1 GPU) |
 | `cpu` | no GPU |
-| `2` | 2 GPUs of the default type |
+| `2` | 2 GPUs of the effective default type |
 | `A100:2` | 2×A100 |
 | `L40S` | 1×L40S |
 | contains `=` | passed through verbatim as `-l` requests |
@@ -41,17 +41,48 @@ Valid `gpu_type` values on SCC: `A100`, `A40`, `A6000`, `H200`, `K2200`,
 Not every type is available to every project; `qsub -w v` verifies a job
 without submitting it and is the way to check.
 
-## Defaults and work directory
+## Defaults: built-in, machine-wide, per-project
 
-Defaults are 1×L40S, 16 cores (`-pe omp 16`), 12h (`-l h_rt=12:00:00`), and
-project `herbdl`. They live in `$XDG_CONFIG_HOME/openresearch/sge.json`; the
-user can also change them from their Sun Grid Engine compute settings.
+A launch takes each value from the first of these that sets it:
 
-Run dirs and the source cache live under an absolute `workDir` (default
-`/projectnb/herbdl/workspaces/herb`, plus a per-user leaf), **not `$HOME`** —
-SCC home directories are quota'd at 10 GB. The layout is
-`<workDir>/<user>/.orx/runs/<runId>/` holding `repo/`, `job.qsub`, `log`, and
-`exit_code`.
+| Layer | Where it lives | Who changes it |
+|---|---|---|
+| 1. Command line | `--host`, `--flavor`, `--timeout` on `orx exp run` | the launch |
+| 2. **This project's defaults** | saved with the project; shown as `projectOverrides` below | the user, in the app's project settings |
+| 3. **Machine-wide defaults** | `$XDG_CONFIG_HOME/openresearch/sge.json`, written by `orx compute configure sge` or the app | the user; every project follows them |
+| 4. Built-in | 1×L40S, 16 cores (`-pe omp 16`), 12h (`-l h_rt=12:00:00`), `-P herbdl`, `workDir` `/projectnb/herbdl/workspaces/herb` | orx |
+
+A project sets any of `workDir`, `sccProject`, `pe`, `slots`, `timeLimit`, `gpus`
+and `gpuType`, one by one; each one it leaves unset follows the machine-wide
+value. `host` and `extraL` are machine-wide only.
+
+**Reading the sge.json file or `orx compute show sge` alone gives the
+machine-wide values, which a project may override.** To state what a run in this
+project will use, read it from the project:
+
+```sh
+orx compute show sge --json     # run from the project's chat or folder
+```
+
+- `effective` is what a launch will use: the machine-wide values with this
+  project's overrides laid over them. Quote this, not the top-level fields.
+- The top-level fields (`sccProject`, `workDir`, …) are the machine-wide values.
+- `projectOverrides` lists only what this project sets for itself; a key absent
+  from it follows the machine. `{}` means the project overrides nothing.
+- `project` names the project the answer is for. Outside any project the output
+  has no `effective`, and the machine-wide values are all there is.
+
+`orx compute status --json` reports the same project overrides as `projectSge`.
+
+Do not use `orx compute configure sge` to give one project different values: it
+rewrites the machine-wide defaults for every project. The user sets
+per-project values in the app's project settings; tell them which field to change.
+
+Run dirs and the source cache live under an absolute `workDir` (the effective
+one, plus a per-user leaf), **not `$HOME`** — SCC home directories are quota'd at
+10 GB. Two projects with different `workDir`s keep separate run dirs and
+caches. The layout is `<workDir>/<user>/.orx/runs/<runId>/` holding `repo/`,
+`job.qsub`, `log`, and `exit_code`.
 
 ## Caches never go to `$HOME`
 

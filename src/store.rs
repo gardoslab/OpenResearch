@@ -7376,6 +7376,9 @@ pub struct ProjectSettings {
     pub disabled_lit_sources: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "SlurmDefaults::is_empty")]
     pub slurm: SlurmDefaults,
+    /// Grid Engine job defaults over the machine's SGE settings; each absent one follows them.
+    #[serde(default, skip_serializing_if = "SgeDefaults::is_empty")]
+    pub sge: SgeDefaults,
     /// The Kubernetes namespace runs go to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k8s_namespace: Option<String>,
@@ -7397,6 +7400,33 @@ pub struct SlurmDefaults {
 }
 
 impl SlurmDefaults {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Grid Engine defaults a project sets over the machine's SGE settings. The login node stays
+/// the machine's: it names an `~/.ssh/config` alias.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SgeDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scc_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_type: Option<String>,
+}
+
+impl SgeDefaults {
     fn is_empty(&self) -> bool {
         *self == Self::default()
     }

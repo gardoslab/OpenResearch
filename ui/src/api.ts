@@ -1086,7 +1086,19 @@ export interface ProjectSettings {
   disabledLitSources?: LitSource[];
   /** `#SBATCH` defaults over the machine's Slurm settings; each absent one follows them. */
   slurm?: SlurmDefaults;
+  /** Grid Engine job defaults over the machine's SGE settings; each absent one follows them. */
+  sge?: SgeDefaults;
   k8sNamespace?: string;
+}
+
+export interface SgeDefaults {
+  workDir?: string;
+  sccProject?: string;
+  pe?: string;
+  slots?: number;
+  timeLimit?: string;
+  gpus?: number;
+  gpuType?: string;
 }
 
 export interface SlurmDefaults {
@@ -1095,8 +1107,8 @@ export interface SlurmDefaults {
   qos?: string;
 }
 
-/** `null` returns a setting to the machine's; `slurm` replaces all three, and `{}` returns them. */
-export type ProjectSettingsEdit = { [Key in Exclude<keyof ProjectSettings, "slurm">]?: ProjectSettings[Key] | null } & { slurm?: SlurmDefaults };
+/** `null` returns a setting to the machine's; `slurm` and `sge` replace all of theirs, and `{}` returns them. */
+export type ProjectSettingsEdit = { [Key in Exclude<keyof ProjectSettings, "slurm" | "sge">]?: ProjectSettings[Key] | null } & { slurm?: SlurmDefaults; sge?: SgeDefaults };
 
 export interface LocalGpu {
   name: string;

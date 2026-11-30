@@ -1497,6 +1497,13 @@ use crate::jobs::sge;
 /// do instead of a row of blanks.
 pub(super) fn sge_settings_json() -> Value {
     let settings = sge::load_settings().ok().flatten().unwrap_or_default();
+    let mut value = sge_values(&settings);
+    value["hosts"] = json!(list_ssh_hosts());
+    value
+}
+
+/// The resolved job values of `settings`, as a launch would use them.
+fn sge_values(settings: &sge::SgeSettings) -> Value {
     json!({
         "host": settings.host,
         "workDir": settings.work_dir.clone().unwrap_or_else(|| sge::DEFAULT_WORK_DIR.to_string()),
@@ -1506,7 +1513,6 @@ pub(super) fn sge_settings_json() -> Value {
         "timeLimit": settings.time_limit_or_default(),
         "gpus": settings.gpus_or_default(),
         "gpuType": settings.gpu_type_or_default(),
-        "hosts": list_ssh_hosts(),
     })
 }
 
@@ -2004,6 +2010,7 @@ pub(super) async fn compute_settings(Query(query): Query<ComputeSettingsQuery>) 
             let own = Store::open()?.project_settings(&project)?;
             payload["projectDefault"] = json!(own.compute);
             payload["projectSlurm"] = json!(own.slurm);
+            payload["projectSge"] = json!(own.sge);
             payload["projectK8sNamespace"] = json!(own.k8s_namespace);
         }
         Ok(payload)
@@ -2219,6 +2226,16 @@ pub(crate) async fn show(backend: &str) -> Result<Value> {
         "openresearch" => openresearch_settings().await,
         _ => return Err(anyhow!("Unknown compute backend: {backend}")),
     })?;
+    if backend == "sge" {
+        let store = Store::open_for_reading()?;
+        if let Some(project) = crate::local::resolve::current_project(&store)? {
+            let own = store.project_settings(&project.id)?.sge;
+            let machine = sge::load_settings()?.unwrap_or_default();
+            value["project"] = json!({"id": project.id, "name": project.name});
+            value["effective"] = sge_values(&machine.with_project(own.clone()));
+            value["projectOverrides"] = json!(own);
+        }
+    }
     if backend == "ssh" {
         if let Some(hosts) = value["hosts"].as_array_mut() {
             for host in hosts {
@@ -2462,6 +2479,43 @@ mod tests {
 
     fn names(hosts: &[Value]) -> Vec<&str> {
         hosts.iter().map(|h| h["host"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_agent_in_a_project_sees_its_sge_overrides_beside_the_machine_values() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        sge::save_settings(&sge::SgeSettings {
+            host: Some("login".into()),
+            scc_project: Some("proactiveai".into()),
+            gpu_type: Some("L40S".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let dir = crate::local::git::TemporaryDirectory::new("orx-sge-project").unwrap();
+        let mut project = crate::local::agent_text::sample_project();
+        project.repo_path = dir.path().to_string_lossy().into_owned();
+        let store = Store::open().unwrap();
+        store.create_local_project(&project).unwrap();
+        store
+            .update_project_settings(&project.id, |settings| {
+                settings.sge.scc_project = Some("herbdl".into());
+                settings.sge.gpu_type = Some("A100".into());
+            })
+            .unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+
+        let status = status().await.unwrap();
+        assert_eq!(status["projectSge"]["sccProject"], "herbdl");
+
+        let shown = show("sge").await.unwrap();
+        assert_eq!(shown["sccProject"], "proactiveai");
+        assert_eq!(shown["projectOverrides"]["sccProject"], "herbdl");
+        assert_eq!(shown["effective"]["sccProject"], "herbdl");
+        assert_eq!(shown["effective"]["gpuType"], "A100");
+        assert_eq!(shown["effective"]["slots"], sge::DEFAULT_SLOTS);
+        assert_eq!(shown["project"]["id"], project.id);
     }
 
     #[tokio::test]

@@ -18,7 +18,9 @@ pub fn launch_spec(args: &crate::ExpRunArgs, _command: &str) -> Result<crate::st
         return Err(anyhow!("--manifest only applies with --backend k8s."));
     }
 
-    let settings = sge::load_settings()?.unwrap_or_default();
+    let settings = sge::load_settings()?
+        .unwrap_or_default()
+        .with_project(crate::local::experiment_project_settings(&args.exp_id)?.sge);
     let host = args
         .host
         .clone()
@@ -49,4 +51,65 @@ pub fn launch_spec(args: &crate::ExpRunArgs, _command: &str) -> Result<crate::st
             "timeout_seconds": time_limit_secs,
         }),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn two_projects_launch_with_their_own_cluster_project_and_work_dir() {
+    if !crate::config::in_test_child(&[]) {
+        return;
+    }
+    sge::save_settings(&sge::SgeSettings {
+        host: Some("login".into()),
+        scc_project: Some("herbdl".into()),
+        work_dir: Some("/projectnb/herbdl/work".into()),
+        gpu_type: Some("L40S".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let store = crate::store::Store::open().unwrap();
+    for id in ["a", "b"] {
+        let mut project = crate::local::agent_text::sample_project();
+        project.id = id.into();
+        project.slug = id.into();
+        store.create_local_project(&project).unwrap();
+        store
+            .create_local_experiment(&crate::local::model::LocalExperiment {
+                id: format!("exp-{id}"),
+                project_id: id.into(),
+                parent_experiment_id: None,
+                slug: format!("exp-{id}"),
+                branch_name: format!("orx/exp-{id}"),
+                title: None,
+                description: None,
+                run_command: "true".into(),
+                agent_status: "idle".into(),
+                created_at: 0,
+                updated_at: 0,
+                chat_session_id: None,
+                archived: false,
+            })
+            .unwrap();
+    }
+    store
+        .update_project_settings("a", |settings| {
+            settings.sge.scc_project = Some("cs599dg".into());
+            settings.sge.work_dir = Some("/projectnb/cs599dg/farid".into());
+        })
+        .unwrap();
+
+    let mut args = crate::compute::tests::tinker_args();
+    args.backend = Some("sge".into());
+    args.flavor = None;
+    args.exp_id = "exp-a".into();
+    let a = launch_spec(&args, "true").unwrap().options;
+    args.exp_id = "exp-b".into();
+    let b = launch_spec(&args, "true").unwrap().options;
+
+    assert_eq!(a["sccProject"], "cs599dg");
+    assert_eq!(a["workDir"], "/projectnb/cs599dg/farid");
+    assert_eq!(b["sccProject"], "herbdl");
+    assert_eq!(b["workDir"], "/projectnb/herbdl/work");
+    // A field the project leaves unset keeps following the machine.
+    assert_eq!(a["resources"], b["resources"]);
 }
