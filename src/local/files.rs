@@ -216,6 +216,7 @@ pub enum FilePresentation {
     Audio,
     Video,
     Pdf,
+    Slides,
     Text,
     Unknown,
     Download,
@@ -228,6 +229,7 @@ impl FilePresentation {
             Self::Audio => "audio",
             Self::Video => "video",
             Self::Pdf => "pdf",
+            Self::Slides => "slides",
             Self::Text => "text",
             Self::Unknown => "unknown",
             Self::Download => "download",
@@ -288,6 +290,7 @@ pub fn content_type_for_path(path: &str) -> &'static str {
         "zip" => "application/zip",
         "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx" => crate::local::slides::PPTX_CONTENT_TYPE,
         "ods" => "application/vnd.oasis.opendocument.spreadsheet",
         "xls" => "application/vnd.ms-excel",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -327,6 +330,8 @@ pub fn presentation_for_path(path: &str) -> FilePresentation {
         FilePresentation::Video
     } else if content_type == "application/pdf" {
         FilePresentation::Pdf
+    } else if content_type == crate::local::slides::PPTX_CONTENT_TYPE {
+        FilePresentation::Slides
     } else if content_type.starts_with("text/")
         || matches!(content_type, "application/json" | "application/xml")
         || matches!(
@@ -359,7 +364,7 @@ pub fn presentation_for_path(path: &str) -> FilePresentation {
 pub fn content_disposition_for_path(path: &str) -> &'static str {
     if matches!(
         presentation_for_path(path),
-        FilePresentation::Download | FilePresentation::Unknown
+        FilePresentation::Download | FilePresentation::Unknown | FilePresentation::Slides
     ) || matches!(
         content_type_for_path(path),
         "application/xml" | "text/html; charset=utf-8"
@@ -781,6 +786,11 @@ mod tests {
             ("sample.webm", "video/webm", FilePresentation::Video),
             ("sample.mov", "video/quicktime", FilePresentation::Video),
             ("paper.pdf", "application/pdf", FilePresentation::Pdf),
+            (
+                "deck.PPTX",
+                crate::local::slides::PPTX_CONTENT_TYPE,
+                FilePresentation::Slides,
+            ),
             (
                 "source.rs",
                 "text/plain; charset=utf-8",

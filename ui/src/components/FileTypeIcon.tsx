@@ -62,6 +62,7 @@ const RULES: [RegExp, Glyph, Tone][] = [
   [/\.(parquet|arrow|feather|h5|hdf5|npy|npz|pkl|pickle|pt|pth|ckpt|safetensors|gguf|bin|onnx|db|sqlite3?)$/i, "data", "teal"],
   [/\.(7z|bz2|gz|rar|tar|tgz|xz|zip|zst)$/i, "archive", "amber"],
   [/\.pdf$/i, "pdf", "red"],
+  [/\.pptx$/i, "document", "orange"],
   [/\.(tex|bib|sty|cls)$/i, "document", "teal"],
   [/\.(docx?|log|rtf|txt|out|err)$/i, "document", "subtext"],
 ];

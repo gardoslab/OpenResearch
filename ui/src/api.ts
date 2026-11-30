@@ -1168,7 +1168,7 @@ export interface ArtifactEntry {
   children?: ArtifactEntry[];
 }
 
-export type FilePresentation = "image" | "audio" | "video" | "pdf" | "text" | "unknown" | "download";
+export type FilePresentation = "image" | "audio" | "video" | "pdf" | "slides" | "text" | "unknown" | "download";
 
 /** Listing of the project's on-disk artifacts directory. */
 export interface ProjectArtifacts {
@@ -1199,7 +1199,7 @@ const decodeFileText = (bytes: ArrayBuffer, truncated: boolean): FileTextBody =>
 };
 
 const isFilePresentation = (value: string | null): value is FilePresentation =>
-  value === "image" || value === "audio" || value === "video" || value === "pdf" ||
+  value === "image" || value === "audio" || value === "video" || value === "pdf" || value === "slides" ||
   value === "text" || value === "unknown" || value === "download";
 
 export interface ArtifactFileMetadata {

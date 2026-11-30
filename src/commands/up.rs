@@ -5892,6 +5892,7 @@ enum RawProjectFileSource {
 async fn project_raw_file(
     Path(id): Path<String>,
     Query(q): Query<ProjectFileQuery>,
+    Query(view): Query<crate::commands::file_serve::ViewQuery>,
     method: Method,
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
@@ -5949,16 +5950,22 @@ async fn project_raw_file(
     let (type_path, source) = source;
     let presentation = local::files::presentation_for_path(&type_path);
     match source {
-        RawProjectFileSource::Disk(file) => crate::commands::file_serve::disk_response(
-            &type_path,
-            file,
-            presentation,
-            &method,
-            &headers,
-            "no-cache",
-        )
-        .await
-        .map_err(ApiError::from),
+        RawProjectFileSource::Disk(file) => {
+            let (type_path, file) = crate::commands::file_serve::apply_view(&view, type_path, file)
+                .await
+                .map_err(|(status, message)| ApiError(status, message))?;
+            let presentation = local::files::presentation_for_path(&type_path);
+            crate::commands::file_serve::disk_response(
+                &type_path,
+                file,
+                presentation,
+                &method,
+                &headers,
+                "no-cache",
+            )
+            .await
+            .map_err(ApiError::from)
+        }
         RawProjectFileSource::Git { repo, spec, size } => {
             crate::commands::file_serve::git_response(
                 &type_path,
@@ -6085,6 +6092,7 @@ async fn absolute_file(
 /// `project_raw_file` for arbitrary on-disk paths.
 async fn absolute_raw_file(
     Query(q): Query<AbsoluteFileQuery>,
+    Query(view): Query<crate::commands::file_serve::ViewQuery>,
     method: Method,
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
@@ -6110,6 +6118,9 @@ async fn absolute_raw_file(
     )
     .await
     .map_err(|e| ApiError::from(anyhow!("file task failed: {e}")))??;
+    let (type_path, file) = crate::commands::file_serve::apply_view(&view, type_path, file)
+        .await
+        .map_err(|(status, message)| ApiError(status, message))?;
     let presentation = local::files::presentation_for_path(&type_path);
     crate::commands::file_serve::disk_response(
         &type_path,
@@ -6228,6 +6239,7 @@ async fn delete_artifact(
 async fn serve_artifact(
     Path(id): Path<String>,
     Query(q): Query<ArtifactPathQuery>,
+    Query(view): Query<crate::commands::file_serve::ViewQuery>,
     method: Method,
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
@@ -6249,6 +6261,9 @@ async fn serve_artifact(
     })
     .await
     .map_err(|e| ApiError::from(anyhow!("file task failed: {e}")))??;
+    let (type_path, file) = crate::commands::file_serve::apply_view(&view, type_path, file)
+        .await
+        .map_err(|(status, message)| ApiError(status, message))?;
     let presentation = local::files::presentation_for_path(&type_path);
     crate::commands::file_serve::disk_response(
         &type_path,

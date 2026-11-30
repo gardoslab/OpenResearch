@@ -145,6 +145,52 @@ fn range_for(
     requested_byte_range(headers, size)
 }
 
+/// `?as=pdf` on a slide deck asks for the deck converted to a PDF.
+#[derive(serde::Deserialize, Default)]
+pub struct ViewQuery {
+    #[serde(rename = "as")]
+    view: Option<String>,
+}
+
+/// Swap a requested deck for its converted PDF; anything else passes through.
+/// A conversion that cannot run is a 400 with the reason (the viewer shows it),
+/// except a LibreOffice that fails mid-conversion, which is orx's 500.
+pub async fn apply_view(
+    view: &ViewQuery,
+    type_path: String,
+    file: std::fs::File,
+) -> std::result::Result<(String, std::fs::File), (StatusCode, String)> {
+    let wants_pdf = view.view.as_deref() == Some("pdf");
+    if !wants_pdf || files::presentation_for_path(&type_path) != FilePresentation::Slides {
+        return Ok((type_path, file));
+    }
+    if crate::local::slides::find_soffice().is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            crate::local::slides::install_hint(),
+        ));
+    }
+    let source = PathBuf::from(&type_path);
+    crate::local::slides::ensure_deck(&source)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pdf = tokio::task::spawn_blocking(move || crate::local::slides::pdf_for(&source))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("slide conversion task failed: {e}"),
+            )
+        })?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let opened = std::fs::File::open(&pdf).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not read converted slides {}: {e}", pdf.display()),
+        )
+    })?;
+    Ok((pdf.to_string_lossy().into_owned(), opened))
+}
+
 /// `type_path` must be the path the bytes actually came from: content type and
 /// disposition are derived from its extension, and an in-repo symlink would
 /// otherwise let a requested name dictate the type of another file's contents.

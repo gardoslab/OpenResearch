@@ -26,7 +26,8 @@ export function mediaPreviewKind(
     presentation === "image" ||
     presentation === "audio" ||
     presentation === "video" ||
-    presentation === "pdf"
+    presentation === "pdf" ||
+    presentation === "slides"
   ) {
     return presentation;
   }
@@ -39,6 +40,68 @@ function DownloadFallback({ url, name, explain = true }: { url: string; name: st
       {explain && <>{m.media_preview_this_browser_can_t_preview_this_media_format()}{" "}</>}
       <a href={url} download={name}>{m.media_preview_download()} {ltr(name)}</a>
     </div>
+  );
+}
+
+/**
+ * orx converts the deck to a PDF on the machine it runs on (`?as=pdf`) and the
+ * PDF viewer shows it. Fetched here rather than handed to PDF.js as a URL so a
+ * conversion that can't run (no LibreOffice) shows its reason, not a blank page.
+ */
+function SlidesPreview({ url, name, onError }: { url: string; name: string; onError: () => void }) {
+  const [state, setState] = useState<{ pdf: string } | { error: string } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let pdf: string | null = null;
+    setState(null);
+    fetch(`${url}${url.includes("?") ? "&" : "?"}as=pdf`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) {
+          const body = (await response.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(body?.error ?? `HTTP ${response.status}`);
+        }
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        pdf = URL.createObjectURL(blob);
+        setState({ pdf });
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setState({ error: error instanceof Error ? error.message : String(error) });
+        }
+      });
+    return () => {
+      controller.abort();
+      if (pdf) URL.revokeObjectURL(pdf);
+    };
+  }, [url]);
+
+  if (!state) {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center">
+        <Spinner />
+      </div>
+    );
+  }
+  if ("error" in state) {
+    return (
+      <div role="alert" className="file-view-note py-2.5 px-4 text-sm text-muted">
+        {m.common_failed_to_load({ error: state.error })}{" "}
+        <a href={url} download={name}>{m.media_preview_download()} {ltr(name)}</a>
+      </div>
+    );
+  }
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <Spinner />
+        </div>
+      }
+    >
+      <PdfPreview key={state.pdf} url={state.pdf} name={name} download={false} onError={onError} />
+    </Suspense>
   );
 }
 
@@ -99,6 +162,8 @@ export function MediaPreview({
        />
       </div>
     );
+  } else if (kind === "slides") {
+    preview = <SlidesPreview url={url} name={name} onError={() => setFailed(true)} />;
   } else {
     preview = (
       <Suspense

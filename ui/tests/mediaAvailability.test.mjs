@@ -42,3 +42,16 @@ test("a browser retains its normal media controls", async () => {
   assert.ok(view.container.querySelector("video[controls]"));
   assert.equal(view.container.querySelector('[role="status"]'),null);
 });
+test("a deck that can't be converted shows why and still offers the deck", async () => {
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    requested.push(String(url));
+    return new Response(JSON.stringify({ error: "Install LibreOffice" }), { status: 400 });
+  };
+  const view = await render(createElement(MediaPreview, { kind: "slides", url: "/api/files/abs/raw?path=%2Fd.pptx", name: "d.pptx" }));
+  await settle();
+  assert.deepEqual(requested, ["/api/files/abs/raw?path=%2Fd.pptx&as=pdf"]);
+  const alert = view.container.querySelector('[role="alert"]');
+  assert.ok(alert.textContent.includes("Install LibreOffice"));
+  assert.equal(alert.querySelector("a[download]").getAttribute("href"), "/api/files/abs/raw?path=%2Fd.pptx");
+});

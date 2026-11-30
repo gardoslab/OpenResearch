@@ -350,10 +350,10 @@ fn kill_process_tree(child: &mut std::process::Child) {
 /// One tool invocation. `timed_out` is kept apart from `ok` because they call
 /// for opposite responses: a TeX error is worth continuing past, a timeout is
 /// not — each remaining pass would spend the same budget again.
-struct Run {
-    ok: bool,
-    timed_out: bool,
-    log: String,
+pub(crate) struct Run {
+    pub(crate) ok: bool,
+    pub(crate) timed_out: bool,
+    pub(crate) log: String,
 }
 
 fn run_pass(binary: &str, dir: &Path, args: &[String]) -> Result<Run> {
@@ -370,7 +370,11 @@ fn run_command(command: Command, label: &str) -> Result<Run> {
 
 /// The runner proper. The timeout is a parameter so the kill path can be tested
 /// without waiting out a real pass budget.
-fn run_with_timeout(mut command: Command, label: &str, timeout: Duration) -> Result<Run> {
+pub(crate) fn run_with_timeout(
+    mut command: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<Run> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
