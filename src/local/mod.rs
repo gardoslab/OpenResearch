@@ -52,6 +52,7 @@ pub mod sge;
 pub mod share;
 pub mod shell_env;
 pub mod skills;
+pub mod slides;
 pub mod slurm;
 pub mod spend;
 pub mod ssh;
